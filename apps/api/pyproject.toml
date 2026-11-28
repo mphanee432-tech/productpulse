@@ -1,0 +1,48 @@
+[project]
+name = "productpulse-api"
+version = "0.1.0"
+description = "ProductPulse AI backend - LLM gateway validation POC"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0",
+    "langchain-core>=0.3.30",
+    "langchain-google-genai>=4.5.3",
+    "langchain-mistralai>=1.2.0",
+    "langchain-openai>=0.3.0",
+    "langgraph>=0.2.60",
+    "openai>=1.60.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-dotenv>=1.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=8.3.0",
+    "respx>=0.22.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "live_llm: opt-in live LLM smoke tests (run with RUN_LIVE_LLM_TESTS=1 pytest -m live_llm)",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = true

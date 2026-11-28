@@ -1,0 +1,26 @@
+# Secrets & local environment files (never commit credentials)
+.env
+.env.*
+!.env.example
+!apps/api/.env.example
+!**/.env.example
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# JavaScript / Next.js
+node_modules/
+.next/
+dist/
+build/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
