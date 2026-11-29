@@ -20,6 +20,11 @@ from app.api.v1.routes import (
     get_model_adapter,
 )
 from app.api.v1.schemas import DemoSeedSummary
+from app.core.auth import (
+    AuthenticatedUser,
+    get_jwt_verifier,
+    get_membership_lookup,
+)
 from app.main import create_app
 from app.orchestration.investigation_state import InvestigationSynthesis, SupervisorPlan
 from app.retrieval.hybrid_rag import RetrievedEvidence
@@ -71,15 +76,21 @@ class _StubEmbeddingAdapter:
         return [1.0] + [0.0] * 1535
 
 
+_TEST_AUTH_HEADERS = {"Authorization": "Bearer test-admin-jwt"}
+
+
 def _build_test_client() -> TestClient:
     app = create_app()
+    test_user = AuthenticatedUser(user_id=uuid.uuid4(), email="admin@taskflow.test")
     app.dependency_overrides[get_database_url] = lambda: "postgresql://u:p@localhost:5432/test"
     app.dependency_overrides[get_checkpoint_database_url] = (
         lambda: "postgresql://u:p@localhost:5432/test"
     )
     app.dependency_overrides[get_model_adapter] = lambda: _StubModelAdapter()
     app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
-    return TestClient(app)
+    app.dependency_overrides[get_jwt_verifier] = lambda: (lambda _token: test_user)
+    app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: "admin")
+    return TestClient(app, headers=_TEST_AUTH_HEADERS)
 
 
 class TestV0ApiRoutesOffline:
@@ -104,6 +115,10 @@ class TestV0ApiRoutesOffline:
 
         monkeypatch.setattr("app.api.v1.routes.apply_rls_poc_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_taskflow_migration", lambda _: None)
+        monkeypatch.setattr("app.api.v1.routes.apply_auth_migration", lambda _: None)
+        monkeypatch.setattr(
+            "app.api.v1.routes.ensure_demo_workspace_membership", lambda *_a, **_kw: None
+        )
         monkeypatch.setattr(
             "app.api.v1.routes._inspect_seeded_workspace",
             lambda _db, _ws, _ver: DemoSeedSummary(

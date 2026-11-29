@@ -150,13 +150,21 @@ export interface V0InvestigationResponse {
   execution_trace?: ExecutionTraceSummary;
 }
 
+interface ApiErrorBody {
+  detail?: string | { code?: string; message?: string };
+}
+
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let detail = `Request failed with HTTP ${response.status}`;
     try {
-      const errBody = (await response.json()) as { detail?: string };
+      const errBody = (await response.json()) as ApiErrorBody;
       if (typeof errBody.detail === "string" && errBody.detail.trim().length > 0) {
         detail = errBody.detail;
+      } else if (errBody.detail && typeof errBody.detail === "object") {
+        const code = errBody.detail.code ? `[${errBody.detail.code}] ` : "";
+        const msg = errBody.detail.message ?? detail;
+        detail = `${code}${msg}`;
       }
     } catch {
       // Fall back to HTTP status text when body is not JSON
@@ -166,20 +174,32 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
-export async function seedDemoWorkspace(): Promise<DemoSeedResponse> {
+function buildAuthHeaders(accessToken: string, includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (includeJson) {
+    headers["Content-Type"] = "application/json";
+  }
+  return headers;
+}
+
+export async function seedDemoWorkspace(accessToken: string): Promise<DemoSeedResponse> {
   const response = await fetch(`${getApiBaseUrl()}/api/v1/demo/seed`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildAuthHeaders(accessToken, true),
   });
   return parseJsonOrThrow<DemoSeedResponse>(response);
 }
 
 export async function fetchWorkspaceMetrics(
   workspaceId: string,
+  accessToken: string,
   signal?: AbortSignal,
 ): Promise<WorkspaceMetricsResponse> {
   const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/metrics`, {
     method: "GET",
+    headers: buildAuthHeaders(accessToken),
     signal,
   });
   return parseJsonOrThrow<WorkspaceMetricsResponse>(response);
@@ -187,15 +207,17 @@ export async function fetchWorkspaceMetrics(
 
 export async function runV0Investigation(
   workspaceId: string,
+  accessToken: string,
   query: string,
   topK = 6,
+  executionMode: ExecutionMode = "multi_agent",
 ): Promise<V0InvestigationResponse> {
   const response = await fetch(
     `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/v0`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query, top_k: topK }),
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ query, top_k: topK, execution_mode: executionMode }),
     },
   );
   return parseJsonOrThrow<V0InvestigationResponse>(response);

@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.v1.schemas import (
     DemoSeedResponse,
@@ -18,6 +18,15 @@ from app.api.v1.schemas import (
     V0InvestigationResponse,
     WorkspaceKpiSummary,
     WorkspaceMetricsResponse,
+)
+from app.core.auth import (
+    INVESTIGATION_ALLOWED_ROLES,
+    AuthenticatedUser,
+    WorkspaceAuthContext,
+    apply_auth_migration,
+    build_workspace_auth_dependency,
+    ensure_demo_workspace_membership,
+    get_current_user,
 )
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
@@ -61,17 +70,6 @@ EXPECTED_DEMO_TICKETS = 85
 router = APIRouter(prefix="/api/v1", tags=["v0"])
 
 
-def get_authorized_workspace_id(
-    workspace_id: Annotated[uuid.UUID, Path(description="Authorized workspace UUID")],
-) -> uuid.UUID:
-    """Validate workspace UUID parameter.
-
-    TODO(POC-05-Auth): Replace with Supabase JWT verification and workspace
-    membership RBAC check before exposing beyond V0 local validation.
-    """
-    return workspace_id
-
-
 def get_database_url() -> str:
     """Load validated PostgreSQL URL from environment settings."""
     try:
@@ -82,6 +80,15 @@ def get_database_url() -> str:
             detail="Database configuration is unavailable.",
         ) from exc
     return settings.database_url.get_secret_value()
+
+
+require_workspace_member = build_workspace_auth_dependency(
+    db_url_dependency=get_database_url,
+)
+require_investigation_role = build_workspace_auth_dependency(
+    db_url_dependency=get_database_url,
+    allowed_roles=INVESTIGATION_ALLOWED_ROLES,
+)
 
 
 def get_checkpoint_database_url() -> str:
@@ -170,16 +177,24 @@ def health_check() -> HealthResponse:
 
 @router.post("/demo/seed", response_model=DemoSeedResponse)
 def seed_demo_workspace(
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     db_url: Annotated[str, Depends(get_database_url)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
 ) -> DemoSeedResponse:
-    """Idempotently apply V0 migrations and seed the fixed TaskFlow demo workspace.
+    """Idempotently apply V0 migrations, enroll the user as demo admin, and seed TaskFlow.
 
     Skips re-seeding if all expected synthetic rows and embeddings already exist
     so repeated clicks do not re-consume Gemini embedding quota.
     """
     apply_rls_poc_migration(db_url)
     apply_taskflow_migration(db_url)
+    apply_auth_migration(db_url)
+    ensure_demo_workspace_membership(
+        db_url,
+        workspace_id=DEMO_WORKSPACE_ID,
+        user_id=current_user.user_id,
+        role="admin",
+    )
 
     existing = _inspect_seeded_workspace(db_url, DEMO_WORKSPACE_ID, DEFAULT_DATASET_VERSION)
     if (
@@ -225,10 +240,11 @@ def seed_demo_workspace(
 
 @router.get("/workspaces/{workspace_id}/metrics", response_model=WorkspaceMetricsResponse)
 def get_workspace_metrics(
-    workspace_id: Annotated[uuid.UUID, Depends(get_authorized_workspace_id)],
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
     db_url: Annotated[str, Depends(get_database_url)],
 ) -> WorkspaceMetricsResponse:
     """Return governed TaskFlow KPIs, monthly churn trend (2026-08..11), and segment metrics."""
+    workspace_id = auth_ctx.workspace_id
     churn_trend: list[MonthlyChurnPoint] = []
     evidence_items = []
     ent_churn_by_month: dict[str, float] = {}
@@ -303,13 +319,14 @@ def get_workspace_metrics(
 )
 def run_v0_investigation(
     body: V0InvestigationRequest,
-    workspace_id: Annotated[uuid.UUID, Depends(get_authorized_workspace_id)],
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_investigation_role)],
     db_url: Annotated[str, Depends(get_database_url)],
     checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
     model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
 ) -> V0InvestigationResponse:
     """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
+    workspace_id = auth_ctx.workspace_id
     cleaned_query = body.query.strip()
     if len(cleaned_query) < 3:
         raise HTTPException(

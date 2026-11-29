@@ -28,6 +28,7 @@ from app.api.v1.routes import (
     get_embedding_adapter,
     get_model_adapter,
 )
+from app.core.auth import AuthenticatedUser, get_jwt_verifier, get_membership_lookup
 from app.main import create_app
 from app.orchestration.investigation_graph import (
     extract_analytics_worker_scope,
@@ -348,14 +349,17 @@ class TestPhase3GraphOptimisation:
         monkeypatch.setattr("app.api.v1.routes.open_postgres_checkpointer", _fake_checkpointer)
 
         app = create_app()
+        test_user = AuthenticatedUser(user_id=uuid.uuid4(), email="admin@taskflow.test")
         app.dependency_overrides[get_database_url] = lambda: "postgresql://u:SECRET@localhost:5432/db"
         app.dependency_overrides[get_checkpoint_database_url] = lambda: "postgresql://u:SECRET@localhost:5432/db"
         app.dependency_overrides[get_model_adapter] = lambda: _ScriptedModelAdapter(
             syntheses=[_valid_synthesis()]
         )
         app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+        app.dependency_overrides[get_jwt_verifier] = lambda: (lambda _token: test_user)
+        app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: "admin")
 
-        client = TestClient(app)
+        client = TestClient(app, headers={"Authorization": "Bearer test-admin-jwt"})
         resp = client.post(
             f"/api/v1/workspaces/{ws}/investigations/v0",
             json={

@@ -1,5 +1,6 @@
 "use client";
 
+import type { Session } from "@supabase/supabase-js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -9,6 +10,8 @@ import {
   FileText,
   Lightbulb,
   Loader2,
+  Lock,
+  LogOut,
   MessageSquareText,
   RefreshCw,
   Search,
@@ -16,7 +19,7 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ChurnTrendChart } from "@/components/churn-trend-chart";
 import {
   DEMO_WORKSPACE_ID,
@@ -26,6 +29,7 @@ import {
   type EvidenceItem,
   type InvestigationRoute,
 } from "@/lib/api";
+import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 
 type ActiveTab = "overview" | "investigations";
 
@@ -64,30 +68,202 @@ export function DashboardShell() {
   const [workspaceId] = useState<string>(DEMO_WORKSPACE_ID);
   const [queryInput, setQueryInput] = useState<string>(SAMPLE_PROMPTS[0]);
 
+  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [emailInput, setEmailInput] = useState<string>("");
+  const [passwordInput, setPasswordInput] = useState<string>("");
+  const [signingIn, setSigningIn] = useState<boolean>(false);
+
+  const supabaseReady = isSupabaseConfigured();
+  const accessToken = session?.access_token ?? "";
+
+  useEffect(() => {
+    if (!supabaseReady) {
+      setAuthLoading(false);
+      return;
+    }
+    const supabase = getSupabaseClient();
+    let mounted = true;
+
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (!mounted) {
+        return;
+      }
+      if (error) {
+        setAuthError(error.message);
+      }
+      setSession(data.session ?? null);
+      setAuthLoading(false);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!mounted) {
+        return;
+      }
+      setSession(nextSession);
+      if (!nextSession) {
+        queryClient.clear();
+      }
+    });
+
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [queryClient, supabaseReady]);
+
+  async function handleSignIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.auth.signInWithPassword({
+        email: emailInput.trim(),
+        password: passwordInput,
+      });
+      if (error) {
+        setAuthError(error.message);
+      } else {
+        setPasswordInput("");
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Sign in failed.");
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleSignOut() {
+    setAuthError(null);
+    try {
+      const supabase = getSupabaseClient();
+      await supabase.auth.signOut();
+    } finally {
+      setSession(null);
+      queryClient.clear();
+    }
+  }
+
   const metricsQuery = useQuery({
     queryKey: ["workspace-metrics", workspaceId],
-    queryFn: ({ signal }) => fetchWorkspaceMetrics(workspaceId, signal),
+    queryFn: ({ signal }) => fetchWorkspaceMetrics(workspaceId, accessToken, signal),
+    enabled: Boolean(accessToken),
   });
 
   const seedMutation = useMutation({
-    mutationFn: () => seedDemoWorkspace(),
+    mutationFn: () => seedDemoWorkspace(accessToken),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["workspace-metrics", workspaceId] });
     },
   });
 
   const investigationMutation = useMutation({
-    mutationFn: (question: string) => runV0Investigation(workspaceId, question, 6),
+    mutationFn: (question: string) => runV0Investigation(workspaceId, accessToken, question, 6),
   });
 
   function handleInvestigationSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = queryInput.trim();
-    if (trimmed.length < 3) {
+    if (trimmed.length < 3 || !accessToken) {
       return;
     }
     setActiveTab("investigations");
     investigationMutation.mutate(trimmed);
+  }
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-600">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin text-indigo-600" />
+        Checking Supabase session...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-semibold text-slate-900">ProductPulse AI</h1>
+              <p className="text-xs text-slate-500">V0 TaskFlow · Supabase Auth Sign In</p>
+            </div>
+          </div>
+
+          {!supabaseReady && (
+            <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+              Configure <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
+              <code className="font-mono">NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY</code> in{" "}
+              <code className="font-mono">apps/web/.env.local</code> to sign in.
+            </div>
+          )}
+
+          {authError && (
+            <div className="mt-5 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSignIn} className="mt-6 space-y-4">
+            <div>
+              <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-700">
+                Email
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                required
+                autoComplete="email"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-700">
+                Password
+              </label>
+              <input
+                id="auth-password"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Enter your Supabase Auth password"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={!supabaseReady || signingIn}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {signingIn ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Lock className="h-4 w-4" />
+              )}
+              {signingIn ? "Signing in..." : "Sign In"}
+            </button>
+          </form>
+
+          <p className="mt-5 text-center text-[11px] text-slate-400">
+            Protected by POC-05 Supabase JWT + PostgreSQL Row Level Security.
+          </p>
+        </div>
+      </div>
+    );
   }
 
   const metrics = metricsQuery.data;
@@ -220,7 +396,10 @@ export function DashboardShell() {
               </div>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="hidden text-xs font-medium text-slate-600 sm:inline">
+                {session.user.email ?? session.user.id.slice(0, 8)}
+              </span>
               <button
                 type="button"
                 onClick={() => seedMutation.mutate()}
@@ -233,6 +412,14 @@ export function DashboardShell() {
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
                 {seedMutation.isPending ? "Seeding / Verifying..." : "Seed / Verify Demo Data"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
               </button>
             </div>
           </div>

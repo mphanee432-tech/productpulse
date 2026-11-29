@@ -18,6 +18,7 @@ from app.api.v1.routes import (
     get_embedding_adapter,
     get_model_adapter,
 )
+from app.core.auth import AuthenticatedUser, get_jwt_verifier, get_membership_lookup
 from app.integrations.embeddings.gemini_embedding import EmbeddingAdapterError
 from app.main import create_app
 from app.orchestration.investigation_state import InvestigationSynthesis, SupervisorPlan
@@ -297,6 +298,7 @@ class TestInvestigationExecutionTraceMetadata:
         )
 
         app = create_app()
+        test_user = AuthenticatedUser(user_id=uuid.uuid4(), email="admin@taskflow.test")
         app.dependency_overrides[get_database_url] = (
             lambda: "postgresql://postgres:SECRET_DB_PW_999@localhost:5432/test"
         )
@@ -305,8 +307,10 @@ class TestInvestigationExecutionTraceMetadata:
         )
         app.dependency_overrides[get_model_adapter] = lambda: _StubModelAdapter()
         app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+        app.dependency_overrides[get_jwt_verifier] = lambda: (lambda _token: test_user)
+        app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: "admin")
 
-        client = TestClient(app)
+        client = TestClient(app, headers={"Authorization": "Bearer test-admin-jwt"})
         resp = client.post(
             f"/api/v1/workspaces/{ws}/investigations/v0",
             json={"query": "Why has enterprise customer churn increased?", "top_k": 6},
