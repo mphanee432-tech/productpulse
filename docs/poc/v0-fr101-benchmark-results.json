@@ -1,0 +1,431 @@
+{
+  "generated_at_utc": "2026-11-29T08:18:18.283761+00:00",
+  "workspace_id": "00000000-0000-4000-8000-000000000001",
+  "dataset_version": "taskflow_v1",
+  "provenance": "synthetic",
+  "budget_caps": {
+    "max_synthesis_retries": 2,
+    "max_llm_calls": 8,
+    "deadline_seconds": 60.0
+  },
+  "provider": "gemini",
+  "actual_model": "gemini-3.5-flash-lite",
+  "runs": [
+    {
+      "case_id": "S01_METRIC_SIMPLE",
+      "query": "What was enterprise monthly logo churn and MRR in November 2026?",
+      "execution_mode": "single_agent",
+      "thread_id": "fr101-801c0e44-s01_metric_simple-single_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 14078.04,
+      "llm_call_count": 1,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 652.78,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 647.25,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 591.06,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 592.49,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 584.63,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1638.79,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 10,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_METRIC_SIMPLE",
+      "query": "What was enterprise monthly logo churn and MRR in November 2026?",
+      "execution_mode": "multi_agent",
+      "thread_id": "fr101-801c0e44-s01_metric_simple-multi_agent",
+      "route": "analytics_only",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 5604.15,
+      "llm_call_count": 2,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 610.97,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 606.33,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 594.58,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 592.73,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 7,
+      "cited_evidence_count": 3,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_FEEDBACK_ONLY",
+      "query": "What are the main performance complaints from enterprise customers?",
+      "execution_mode": "single_agent",
+      "thread_id": "fr101-801c0e44-s01_feedback_only-single_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 7889.8,
+      "llm_call_count": 1,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 632.42,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 605.31,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 601.6,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 671.06,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 634.24,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1554.72,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 10,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_FEEDBACK_ONLY",
+      "query": "What are the main performance complaints from enterprise customers?",
+      "execution_mode": "multi_agent",
+      "thread_id": "fr101-801c0e44-s01_feedback_only-multi_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 6611.59,
+      "llm_call_count": 2,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 588.64,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 581.34,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 593.47,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 581.58,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 610.12,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1889.1,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 10,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_CHURN_COMPLEX",
+      "query": "Why has enterprise customer churn increased?",
+      "execution_mode": "single_agent",
+      "thread_id": "fr101-801c0e44-s01_churn_complex-single_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 20239.35,
+      "llm_call_count": 2,
+      "synthesis_retries": 1,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 573.55,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 626.03,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 663.17,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 654.81,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 656.72,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1481.72,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 10,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_CHURN_COMPLEX",
+      "query": "Why has enterprise customer churn increased?",
+      "execution_mode": "multi_agent",
+      "thread_id": "fr101-801c0e44-s01_churn_complex-multi_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 15618.6,
+      "llm_call_count": 2,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 671.8,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 636.61,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 662.77,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 590.27,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 1738.42,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1598.51,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 8,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    },
+    {
+      "case_id": "S01_CHURN_COMPLEX_RESUME",
+      "query": "Why has enterprise customer churn increased?",
+      "execution_mode": "multi_agent",
+      "thread_id": "fr101-801c0e44-s01_churn_complex-multi_agent",
+      "route": "both",
+      "outcome": "COMPLETED",
+      "loop_exit_reason": "passed",
+      "total_latency_ms": 3872.7,
+      "llm_call_count": 2,
+      "synthesis_retries": 0,
+      "tools_called": [
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 671.8,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_monthly_churn",
+          "status": "ok",
+          "latency_ms": 636.61,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_mrr",
+          "status": "ok",
+          "latency_ms": 662.77,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_segment_metrics",
+          "status": "ok",
+          "latency_ms": 590.27,
+          "error_code": null
+        },
+        {
+          "tool_name": "get_feedback_counts",
+          "status": "ok",
+          "latency_ms": 1738.42,
+          "error_code": null
+        },
+        {
+          "tool_name": "hybrid_search_support_tickets",
+          "status": "ok",
+          "latency_ms": 1598.51,
+          "error_code": null
+        }
+      ],
+      "evidence_count": 14,
+      "cited_evidence_count": 8,
+      "citation_valid": true,
+      "no_prohibited_causal_claim": true,
+      "frozen_nodes_reused": [
+        "analytics_agent",
+        "feedback_agent"
+      ],
+      "provider": "gemini",
+      "actual_model": "gemini-3.5-flash-lite"
+    }
+  ],
+  "aggregates": {
+    "single_agent": {
+      "execution_mode": "single_agent",
+      "total_runs": 3,
+      "completed_runs": 3,
+      "task_success_rate_pct": 100.0,
+      "avg_latency_ms": 14069.06,
+      "total_llm_calls": 4,
+      "total_synthesis_retries": 1,
+      "citation_valid_runs": 3,
+      "causal_guardrail_pass_runs": 3,
+      "total_frozen_nodes_reused": 0
+    },
+    "multi_agent": {
+      "execution_mode": "multi_agent",
+      "total_runs": 3,
+      "completed_runs": 3,
+      "task_success_rate_pct": 100.0,
+      "avg_latency_ms": 9278.11,
+      "total_llm_calls": 6,
+      "total_synthesis_retries": 0,
+      "citation_valid_runs": 3,
+      "causal_guardrail_pass_runs": 3,
+      "total_frozen_nodes_reused": 0
+    }
+  }
+}

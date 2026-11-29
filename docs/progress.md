@@ -14,6 +14,7 @@ Validate and harden the **V0 Technical Validation** vertical slice of ProductPul
 - **Phase 1 Harness Optimisation (Verified):** Tightened `AGENTS.md` from `44,643` bytes to `5,578` bytes, created `docs/progress.md`, added 5 deterministic guardrail tests (`test_harness_guardrails.py`), added typed `ToolResult` contracts (`app/tools/contracts.py`) across governed analytics & Hybrid RAG, and attached secret-free `ExecutionTraceSummary` metadata to `V0InvestigationResponse`. Verified: `ruff` clean, `mypy` 0 issues (36 files), offline `pytest` `75 passed, 27 skipped`, `apps/web/` `tsc --noEmit` + `next build` clean.
 - **Phase 2 Loop Optimisation (Verified):** Added `ValidationFeedback`, `LoopBudgetConfig` (`HLG-03`: max 2 synthesis retries, max 8 LLM calls, 60s deadline), bounded synthesis repair without re-running specialists, deterministic 3-exit router (`passed`, `same_failure_twice`, `retry_cap_reached`, `llm_call_cap_reached`, `deadline_exceeded`), and `outcome`/`loop_exit_reason`/`synthesis_retries` on `ExecutionTraceSummary` + `V0InvestigationResponse` + `apps/web/src/lib/api.ts`. Verified with 7 fault-injection unit tests (`test_loop_optimisation_unit.py`): `ruff` clean, `mypy` 0 issues (36 files), offline `pytest` `82 passed, 27 skipped`, `apps/web/` `tsc --noEmit` + `next build` clean.
 - **Phase 3 Graph Optimisation (Verified):** Added `execution_mode` (`"single_agent"` | `"multi_agent"`, default `"multi_agent"`) using identical `ToolResult` tools + 3-exit validation loop, `FrozenNodeRecord` with SHA-256 `input_hash` caching/invalidation (`merge_frozen_nodes_reducer`, `merge_reused_nodes_reducer`), strictly scoped worker context extractors (`extract_analytics_worker_scope`, `extract_feedback_worker_scope`), and `execution_mode`/`frozen_nodes_reused` on `ExecutionTraceSummary` + `apps/web/src/lib/api.ts`. Verified with 4 new unit tests (`test_graph_optimisation_unit.py`): `ruff` clean, `mypy` 0 issues (36 files), offline `pytest` `86 passed, 27 skipped`, `apps/web/` `tsc --noEmit` + `next build` clean.
+- **FR-101 Benchmark Harness (Verified Offline, Ready for Live Run):** Built `apps/api/app/evals/v0_architecture_benchmark.py` (3 TaskFlow S01 cases across `single_agent` vs `multi_agent` + `S01_CHURN_COMPLEX_RESUME` frozen-node check, deterministic scoring, Markdown + JSON report generator), offline unit tests (`test_v0_benchmark_unit.py`), and opt-in live entrypoint (`test_live_v0_benchmark_fr101.py`, `@pytest.mark.live_db`). Verified: `ruff` clean, `mypy` 0 issues (38 files), offline `pytest` `88 passed, 28 skipped`. No fabricated reports written to `docs/poc/`.
 
 ## Known
 - **Approved Governance (HLG-01–04):** Explicit PO acceptance for V0 changes (`HLG-01`), same-model clean-context Critic baseline (`HLG-02`), V0 runtime cap of max 2 synthesis retries / max 8 LLM calls / 60s deadline (`HLG-03`), concise `< 10 KB` root `AGENTS.md` map (`HLG-04`).
@@ -33,9 +34,9 @@ Validate and harden the **V0 Technical Validation** vertical slice of ProductPul
 - **Note on Architecture Doc Filename:** The repository file is currently named `docs/architecture/systemdesig.md`.
 
 ## Next
-1. Obtain Product Owner sign-off (`HLG-01`) on the completed **Harness -> Loop -> Graph** V0 reliability pass (Phases 1–3).
-2. Wire Supabase JWT + workspace membership RBAC into `get_authorized_workspace_id` (`TODO(POC-05-Auth)`).
-3. Run formal `single_agent` vs `multi_agent` quality/latency/cost comparison (`FR-101`) and integrate Langfuse observability in V1.
+1. Execute the live FR-101 benchmark (`RUN_LIVE_DB_TESTS=1`) against Supabase + Gemini to generate measured `docs/poc/v0-fr101-benchmark-results.json` and `docs/poc/v0-fr101-single-vs-multi-agent-benchmark.md`.
+2. Obtain Product Owner sign-off (`HLG-01`) on the completed **Harness -> Loop -> Graph** V0 reliability pass and FR-101 benchmark results.
+3. Wire Supabase JWT + workspace membership RBAC into `get_authorized_workspace_id` (`TODO(POC-05-Auth)`) and integrate Langfuse observability in V1.
 
 ## Never
 - Never read, print, log, or modify `apps/api/.env`, and never commit secrets.
