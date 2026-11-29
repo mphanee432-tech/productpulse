@@ -1,0 +1,487 @@
+"""Offline fault-injection unit tests for Phase 2: Loop Optimisation.
+
+Verifies:
+1. ValidationFeedback structured contract (failed_check, expected, saw, where, fence, dead_ends, failure_signature).
+2. Exit 1 (passed): first-try pass -> COMPLETED.
+3. Bounded repair: retry 1 receives ValidationFeedback + dead_ends without re-running specialists -> COMPLETED.
+4. Exit 2 (same_failure_twice): repeated normalized failure_signature -> immediate stop (PARTIAL/FAILED).
+5. Exit 3 (HLG-03 caps): retry_cap_reached (max 2), llm_call_cap_reached (max 8), deadline_exceeded (60s).
+6. ExecutionTraceSummary exposes outcome, loop_exit_reason, and synthesis_retries with zero secrets.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import MemorySaver
+
+from app.api.v1.routes import (
+    get_checkpoint_database_url,
+    get_database_url,
+    get_embedding_adapter,
+    get_model_adapter,
+)
+from app.main import create_app
+from app.orchestration.investigation_graph import (
+    LoopBudgetConfig,
+    run_v0_investigation_graph,
+)
+from app.orchestration.investigation_state import (
+    InvestigationSynthesis,
+    SupervisorPlan,
+    ValidationFeedback,
+)
+from app.retrieval.hybrid_rag import RetrievedEvidence
+from app.seed.taskflow_seed import DEFAULT_DATASET_VERSION
+from app.tools.governed_analytics import EvidenceItem
+
+
+class _SequenceStructuredRunnable:
+    """Returns a scripted sequence of structured outputs while recording received prompts."""
+
+    def __init__(self, responses: Sequence[Any], captured_prompts: list[str]) -> None:
+        self._responses = list(responses)
+        self._captured_prompts = captured_prompts
+        self._index = 0
+
+    def invoke(self, messages: Any) -> Any:
+        prompt_text = "\n".join(str(getattr(m, "content", m)) for m in messages)
+        self._captured_prompts.append(prompt_text)
+        idx = min(self._index, len(self._responses) - 1)
+        self._index += 1
+        return self._responses[idx]
+
+
+class _ScriptedModelAdapter:
+    def __init__(
+        self,
+        *,
+        plan: SupervisorPlan,
+        syntheses: Sequence[InvestigationSynthesis],
+    ) -> None:
+        self.last_metadata = None
+        self.supervisor_prompts: list[str] = []
+        self.synthesis_prompts: list[str] = []
+        self._plan_runnable = _SequenceStructuredRunnable([plan], self.supervisor_prompts)
+        self._synth_runnable = _SequenceStructuredRunnable(syntheses, self.synthesis_prompts)
+
+    def get_structured_model(self, pydantic_schema: type[Any]) -> _SequenceStructuredRunnable:
+        if pydantic_schema is SupervisorPlan:
+            return self._plan_runnable
+        if pydantic_schema is InvestigationSynthesis:
+            return self._synth_runnable
+        raise AssertionError(f"Unexpected schema requested: {pydantic_schema}")
+
+
+class _StubEmbeddingAdapter:
+    model_id = "gemini-embedding-2"
+    dimensions = 1536
+
+    def embed_documents(self, texts: Any) -> list[list[float]]:
+        return [[1.0] + [0.0] * 1535 for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return [1.0] + [0.0] * 1535
+
+
+def _patch_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    specialist_counter: dict[str, int],
+    return_empty: bool = False,
+) -> None:
+    def _fake_churn(
+        _db: str, _ws: Any, period: str, segment: str | None = None, dataset_version: str = "taskflow_v1"
+    ) -> EvidenceItem:
+        specialist_counter["analytics"] += 1
+        return EvidenceItem(
+            evidence_id=f"ev_churn_{period}_{segment or 'all'}",
+            source_ref=f"taskflow_subscriptions:period={period}:segment={segment or 'all'}",
+            dataset_version=dataset_version,
+            metric="monthly_logo_churn_pct",
+            value=6.17 if period == "2026-11" else 3.80,
+            unit="percent",
+            period=period,
+            segment=segment,
+            sample_size=0 if return_empty else 81,
+        )
+
+    def _fake_mrr(
+        _db: str, _ws: Any, period: str, segment: str | None = None, dataset_version: str = "taskflow_v1"
+    ) -> EvidenceItem:
+        return EvidenceItem(
+            evidence_id=f"ev_mrr_{period}_{segment or 'all'}",
+            source_ref=f"taskflow_subscriptions:period={period}:segment={segment or 'all'}:status=active",
+            dataset_version=dataset_version,
+            metric="active_mrr_usd",
+            value=0.0 if return_empty else 190000.0,
+            unit="usd",
+            period=period,
+            segment=segment,
+            sample_size=0 if return_empty else 76,
+        )
+
+    def _fake_seg_metrics(
+        _db: str, _ws: Any, period: str, dataset_version: str = "taskflow_v1"
+    ) -> list[EvidenceItem]:
+        return []
+
+    def _fake_feedback_counts(
+        _db: str,
+        _ws: Any,
+        category: str | None = None,
+        segment: str | None = None,
+        dataset_version: str = "taskflow_v1",
+    ) -> EvidenceItem:
+        specialist_counter["feedback"] += 1
+        return EvidenceItem(
+            evidence_id="ev_fb_perf_enterprise",
+            source_ref="taskflow_support_tickets:category=performance:segment=enterprise",
+            dataset_version=dataset_version,
+            metric="support_ticket_count",
+            value=0 if return_empty else 36,
+            unit="count",
+            segment=segment,
+            sample_size=0 if return_empty else 36,
+        )
+
+    def _fake_hybrid_search(_db: str, **kwargs: Any) -> list[RetrievedEvidence]:
+        if return_empty:
+            return []
+        return [
+            RetrievedEvidence(
+                ticket_id="t-100",
+                subject="Enterprise analytics dashboard query timeout",
+                excerpt="Large rollups time out after 30 seconds.",
+                category="performance",
+                severity="critical",
+                segment="enterprise",
+                rrf_score=0.032787,
+                vector_rank=1,
+                fts_rank=1,
+                source_ref="taskflow_support_tickets:t-100",
+                dataset_version=DEFAULT_DATASET_VERSION,
+            )
+        ]
+
+    monkeypatch.setattr("app.tools.governed_analytics.get_monthly_churn", _fake_churn)
+    monkeypatch.setattr("app.tools.governed_analytics.get_mrr", _fake_mrr)
+    monkeypatch.setattr("app.tools.governed_analytics.get_segment_metrics", _fake_seg_metrics)
+    monkeypatch.setattr("app.tools.governed_analytics.get_feedback_counts", _fake_feedback_counts)
+    monkeypatch.setattr(
+        "app.retrieval.hybrid_rag.hybrid_search_support_tickets",
+        _fake_hybrid_search,
+    )
+
+
+def _valid_synthesis() -> InvestigationSynthesis:
+    return InvestigationSynthesis(
+        executive_summary="Synthetic TaskFlow enterprise churn rose from 3.80% to 6.17%.",
+        key_findings=["Observed 6.17% enterprise churn in 2026-11."],
+        hypotheses=["Performance timeouts may correlate with higher churn."],
+        recommended_actions=["Profile slow enterprise dashboard queries."],
+        cited_evidence_ids=["ev_churn_2026-11_enterprise", "ev_ticket_t-100"],
+        limitations=[],
+    )
+
+
+class TestPhase2LoopOptimisationFaultInjection:
+    """Fault-injection tests proving structured repair and all 3 deterministic loop exits."""
+
+    def test_exit_1_first_try_pass_completes_with_zero_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[_valid_synthesis()],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["loop_exit_reason"] == "passed"
+        assert result["synthesis_retries"] == 0
+        assert result["validation_passed"] is True
+        assert result["llm_call_count"] == 2
+        assert result["last_feedback"] is None
+
+    def test_repair_and_pass_on_retry_1_without_rerunning_specialists(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        bad_first = InvestigationSynthesis(
+            executive_summary="Synthetic TaskFlow enterprise churn rose.",
+            key_findings=["Enterprise churn rose to 6.17%."],
+            hypotheses=["Possible correlation with timeouts."],
+            recommended_actions=["Investigate queries."],
+            cited_evidence_ids=["ev_fabricated_999"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad_first, _valid_synthesis()],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["loop_exit_reason"] == "passed"
+        assert result["synthesis_retries"] == 1
+        assert result["validation_passed"] is True
+        assert result["llm_call_count"] == 3  # 1 supervisor + 2 synthesis
+        # Specialists must NOT have re-run during synthesis repair
+        assert counter["analytics"] == 2  # Oct + Nov called once in analytics_agent
+        assert counter["feedback"] == 1
+        # Retry prompt must include structured ValidationFeedback + dead_ends
+        assert len(adapter.synthesis_prompts) == 2
+        retry_prompt = adapter.synthesis_prompts[1]
+        assert "INVALID_EVIDENCE_CITATION" in retry_prompt
+        assert "ev_fabricated_999" in retry_prompt
+        assert "DEAD_ENDS" in retry_prompt or "dead_ends" in retry_prompt
+
+    def test_exit_2_same_failure_twice_escalates_immediately_to_partial(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        # Slightly different wording, same normalized failure signature (PROHIBITED_CAUSAL_CLAIM)
+        causal_1 = InvestigationSynthesis(
+            executive_summary="Performance issues are a proven cause of churn in TaskFlow.",
+            key_findings=["Churn is 6.17%."],
+            hypotheses=[],
+            recommended_actions=["Fix queries."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        causal_2 = InvestigationSynthesis(
+            executive_summary="Dashboard timeouts are the sole cause of churn this quarter.",
+            key_findings=["Churn is 6.17%."],
+            hypotheses=[],
+            recommended_actions=["Optimize exports."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[causal_1, causal_2, _valid_synthesis()],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+            budget=LoopBudgetConfig(max_synthesis_retries=2, max_llm_calls=8, deadline_seconds=60.0),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["loop_exit_reason"] == "same_failure_twice"
+        assert result["synthesis_retries"] == 1  # stopped after 2nd identical failure, before retry 2
+        assert result["validation_passed"] is False
+        assert len(adapter.synthesis_prompts) == 2
+        feedback = ValidationFeedback.model_validate(result["last_feedback"])
+        assert feedback.failed_check == "PROHIBITED_CAUSAL_CLAIM"
+        assert feedback.failure_signature == "PROHIBITED_CAUSAL_CLAIM"
+        assert len(feedback.dead_ends) >= 1
+
+    def test_exit_3_retry_cap_reached_stops_at_max_2_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        # Three distinct failure signatures so same_failure_twice does NOT trigger first
+        fail_1 = InvestigationSynthesis(
+            executive_summary="Synthetic summary.",
+            key_findings=["Churn rose."],
+            hypotheses=[],
+            recommended_actions=["Fix."],
+            cited_evidence_ids=["ev_bad_1"],
+            limitations=[],
+        )
+        fail_2 = InvestigationSynthesis(
+            executive_summary="Timeouts are a proven cause of churn.",
+            key_findings=["Churn rose."],
+            hypotheses=[],
+            recommended_actions=["Fix."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        fail_3 = InvestigationSynthesis(
+            executive_summary="   ",
+            key_findings=[],
+            hypotheses=[],
+            recommended_actions=[],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[fail_1, fail_2, fail_3],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+            budget=LoopBudgetConfig(max_synthesis_retries=2, max_llm_calls=8, deadline_seconds=60.0),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["loop_exit_reason"] == "retry_cap_reached"
+        assert result["synthesis_retries"] == 2
+        assert len(adapter.synthesis_prompts) == 3  # initial + 2 retries
+
+    def test_exit_3_llm_call_cap_reached_stops_immediately(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        bad_1 = InvestigationSynthesis(
+            executive_summary="Synthetic summary.",
+            key_findings=[],
+            hypotheses=[],
+            recommended_actions=[],
+            cited_evidence_ids=["ev_bad_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad_1, _valid_synthesis()],
+        )
+
+        # Cap LLM calls at 2 (1 supervisor + 1 initial synthesis -> no retry permitted)
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+            budget=LoopBudgetConfig(max_synthesis_retries=2, max_llm_calls=2, deadline_seconds=60.0),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["loop_exit_reason"] == "llm_call_cap_reached"
+        assert result["llm_call_count"] == 2
+        assert result["synthesis_retries"] == 0
+
+    def test_exit_3_deadline_exceeded_stops_deterministically_without_sleeping(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        # Fake monotonic clock: starts at 100.0, jumps to 165.0 before validation
+        clock_ticks = iter([100.0, 165.0, 165.0, 165.0])
+        bad_1 = InvestigationSynthesis(
+            executive_summary="Synthetic summary.",
+            key_findings=[],
+            hypotheses=[],
+            recommended_actions=[],
+            cited_evidence_ids=["ev_bad_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad_1, _valid_synthesis()],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+            budget=LoopBudgetConfig(max_synthesis_retries=2, max_llm_calls=8, deadline_seconds=60.0),
+            clock_fn=lambda: next(clock_ticks, 165.0),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["loop_exit_reason"] == "deadline_exceeded"
+        assert result["synthesis_retries"] == 0
+
+    def test_api_response_exposes_outcome_loop_exit_reason_and_synthesis_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ws = uuid.uuid4()
+        counter = {"analytics": 0, "feedback": 0}
+        _patch_tools(monkeypatch, specialist_counter=counter)
+
+        @contextmanager
+        def _fake_checkpointer(_url: str, *, run_setup: bool = False):
+            yield MemorySaver()
+
+        monkeypatch.setattr("app.api.v1.routes.open_postgres_checkpointer", _fake_checkpointer)
+
+        bad_1 = InvestigationSynthesis(
+            executive_summary="Synthetic summary.",
+            key_findings=[],
+            hypotheses=[],
+            recommended_actions=[],
+            cited_evidence_ids=["ev_bad_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad_1, _valid_synthesis()],
+        )
+
+        app = create_app()
+        app.dependency_overrides[get_database_url] = lambda: "postgresql://u:SECRET_PW@localhost:5432/db"
+        app.dependency_overrides[get_checkpoint_database_url] = lambda: "postgresql://u:SECRET_CP@localhost:5432/db"
+        app.dependency_overrides[get_model_adapter] = lambda: adapter
+        app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+
+        client = TestClient(app)
+        resp = client.post(
+            f"/api/v1/workspaces/{ws}/investigations/v0",
+            json={"query": "Why has enterprise customer churn increased?", "top_k": 6},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["outcome"] == "COMPLETED"
+        trace = data["execution_trace"]
+        assert trace["outcome"] == "COMPLETED"
+        assert trace["loop_exit_reason"] == "passed"
+        assert trace["synthesis_retries"] == 1
+        assert "SECRET_PW" not in str(trace)
+        assert "SECRET_CP" not in str(trace)

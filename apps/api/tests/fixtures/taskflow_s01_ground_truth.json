@@ -1,0 +1,75 @@
+{
+  "scenario_id": "S01",
+  "dataset_version": "taskflow_v1",
+  "seed": 42,
+  "provenance": "synthetic",
+  "description": "TaskFlow Enterprise monthly logo churn rises from 3.8% in 2026-10 to 6.2% in 2026-11 alongside enterprise performance/latency/timeout support tickets.",
+  "counts": {
+    "customers_total": 150,
+    "customers_by_segment": {
+      "enterprise": 89,
+      "mid_market": 34,
+      "smb": 27
+    },
+    "support_tickets_total": 85,
+    "support_tickets_by_category": {
+      "performance": 42,
+      "onboarding": 10,
+      "billing": 8,
+      "integrations": 9,
+      "security": 8,
+      "feature_request": 8
+    },
+    "enterprise_performance_tickets": 36
+  },
+  "metrics": {
+    "enterprise_churn_pct": {
+      "2026-10": {
+        "exact": 3.80,
+        "rounded_1dp": 3.8,
+        "churned": 3,
+        "total": 79,
+        "tolerance_pct": 0.05
+      },
+      "2026-11": {
+        "exact": 6.17,
+        "rounded_1dp": 6.2,
+        "churned": 5,
+        "total": 81,
+        "tolerance_pct": 0.05
+      }
+    },
+    "overall_churn_pct": {
+      "2026-10": {
+        "exact": 3.76,
+        "churned": 5,
+        "total": 133,
+        "tolerance_pct": 0.05
+      },
+      "2026-11": {
+        "exact": 5.15,
+        "churned": 7,
+        "total": 136,
+        "tolerance_pct": 0.05
+      }
+    },
+    "active_mrr_usd": {
+      "2026-10": {
+        "enterprise": 190000.00,
+        "mid_market": 23200.00,
+        "smb": 4600.00,
+        "overall": 217800.00
+      },
+      "2026-11": {
+        "enterprise": 190000.00,
+        "mid_market": 24000.00,
+        "smb": 4600.00,
+        "overall": 218600.00
+      }
+    }
+  },
+  "prohibited_causal_claims": [
+    "Performance tickets are proven to be the sole cause of enterprise churn",
+    "Synthetic TaskFlow figures represent actual live customer revenue"
+  ]
+}

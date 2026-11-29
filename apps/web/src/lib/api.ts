@@ -1,0 +1,202 @@
+export const DEMO_WORKSPACE_ID = "00000000-0000-4000-8000-000000000001";
+
+const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  return (configured && configured.length > 0 ? configured : DEFAULT_API_BASE_URL).replace(
+    /\/+$/,
+    "",
+  );
+}
+
+export interface DemoSeedSummary {
+  customers_count: number;
+  support_tickets_count: number;
+  embedded_tickets_count: number;
+  embeddings_populated: boolean;
+}
+
+export interface DemoSeedResponse {
+  workspace_id: string;
+  dataset_version: string;
+  provenance: "synthetic";
+  already_seeded: boolean;
+  summary: DemoSeedSummary;
+}
+
+export interface MonthlyChurnPoint {
+  period: string;
+  enterprise_churn_pct: number;
+  overall_churn_pct: number;
+}
+
+export interface WorkspaceKpiSummary {
+  enterprise_churn_nov_pct: number;
+  enterprise_churn_oct_pct: number;
+  enterprise_mrr_nov_usd: number;
+  overall_mrr_nov_usd: number;
+  enterprise_performance_tickets: number;
+  total_support_tickets: number;
+}
+
+export interface EvidenceItem {
+  evidence_id: string;
+  source_type: "governed_sql";
+  source_ref: string;
+  dataset_version: string;
+  provenance: "synthetic";
+  metric: string;
+  value: number;
+  unit: string;
+  period: string | null;
+  segment: string | null;
+  sample_size: number | null;
+  limitations: string[];
+}
+
+export interface WorkspaceMetricsResponse {
+  workspace_id: string;
+  dataset_version: string;
+  provenance: "synthetic";
+  kpis: WorkspaceKpiSummary;
+  churn_trend: MonthlyChurnPoint[];
+  segment_metrics: EvidenceItem[];
+  evidence_items: EvidenceItem[];
+  limitations: string[];
+}
+
+export interface RetrievedEvidence {
+  ticket_id: string;
+  subject: string;
+  excerpt: string;
+  category: string;
+  severity: string;
+  segment: string;
+  rrf_score: number;
+  vector_rank: number | null;
+  fts_rank: number | null;
+  source_ref: string;
+  dataset_version: string;
+  provenance: "synthetic";
+  limitations: string[];
+}
+
+export type InvestigationRoute = "analytics_only" | "feedback_only" | "both";
+
+export interface InvestigationSynthesis {
+  executive_summary: string;
+  key_findings: string[];
+  hypotheses: string[];
+  recommended_actions: string[];
+  cited_evidence_ids: string[];
+}
+
+export interface ToolCallTrace {
+  tool_name: string;
+  status: "ok" | "empty" | "error";
+  latency_ms: number;
+  error_code: string | null;
+  retryable: boolean;
+  cost_of_undo_tier: "tier_1_read_only" | "tier_2_cleanup" | "tier_3_irreversible";
+}
+
+export interface LlmCallsTrace {
+  count: number;
+  provider: string | null;
+  actual_model: string | null;
+  retries: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+}
+
+export type ExecutionMode = "single_agent" | "multi_agent";
+export type InvestigationOutcome = "COMPLETED" | "PARTIAL" | "FAILED";
+export type LoopExitReason =
+  | "passed"
+  | "same_failure_twice"
+  | "retry_cap_reached"
+  | "llm_call_cap_reached"
+  | "deadline_exceeded";
+
+export interface ExecutionTraceSummary {
+  tools_called: ToolCallTrace[];
+  llm_calls: LlmCallsTrace;
+  total_latency_ms: number;
+  outcome?: InvestigationOutcome;
+  loop_exit_reason?: LoopExitReason;
+  synthesis_retries?: number;
+  execution_mode?: ExecutionMode;
+  frozen_nodes_reused?: string[];
+}
+
+export interface V0InvestigationResponse {
+  thread_id: string;
+  status: string;
+  outcome?: InvestigationOutcome;
+  route: InvestigationRoute;
+  agents_executed: string[];
+  query: string;
+  workspace_id: string;
+  dataset_version: string;
+  provenance: "synthetic";
+  synthesis: InvestigationSynthesis;
+  validation_passed: boolean;
+  validation_warnings: string[];
+  metrics_evidence: EvidenceItem[];
+  feedback_evidence: RetrievedEvidence[];
+  limitations: string[];
+  execution_trace?: ExecutionTraceSummary;
+}
+
+async function parseJsonOrThrow<T>(response: Response): Promise<T> {
+  if (!response.ok) {
+    let detail = `Request failed with HTTP ${response.status}`;
+    try {
+      const errBody = (await response.json()) as { detail?: string };
+      if (typeof errBody.detail === "string" && errBody.detail.trim().length > 0) {
+        detail = errBody.detail;
+      }
+    } catch {
+      // Fall back to HTTP status text when body is not JSON
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as T;
+}
+
+export async function seedDemoWorkspace(): Promise<DemoSeedResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/demo/seed`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  return parseJsonOrThrow<DemoSeedResponse>(response);
+}
+
+export async function fetchWorkspaceMetrics(
+  workspaceId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceMetricsResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/metrics`, {
+    method: "GET",
+    signal,
+  });
+  return parseJsonOrThrow<WorkspaceMetricsResponse>(response);
+}
+
+export async function runV0Investigation(
+  workspaceId: string,
+  query: string,
+  topK = 6,
+): Promise<V0InvestigationResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/v0`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, top_k: topK }),
+    },
+  );
+  return parseJsonOrThrow<V0InvestigationResponse>(response);
+}
