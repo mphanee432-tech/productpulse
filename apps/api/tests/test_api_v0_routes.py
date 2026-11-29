@@ -116,6 +116,7 @@ class TestV0ApiRoutesOffline:
         monkeypatch.setattr("app.api.v1.routes.apply_rls_poc_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_taskflow_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_auth_migration", lambda _: None)
+        monkeypatch.setattr("app.api.v1.routes.apply_investigation_events_migration", lambda _: None)
         monkeypatch.setattr(
             "app.api.v1.routes.ensure_demo_workspace_membership", lambda *_a, **_kw: None
         )

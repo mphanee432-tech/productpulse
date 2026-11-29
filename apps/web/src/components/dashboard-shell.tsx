@@ -23,11 +23,14 @@ import { useEffect, useState, type FormEvent } from "react";
 import { ChurnTrendChart } from "@/components/churn-trend-chart";
 import {
   DEMO_WORKSPACE_ID,
+  fetchInvestigationEvents,
   fetchWorkspaceMetrics,
-  runV0Investigation,
   seedDemoWorkspace,
+  streamV0Investigation,
   type EvidenceItem,
   type InvestigationRoute,
+  type StreamEventFrame,
+  type V0InvestigationResponse,
 } from "@/lib/api";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 
@@ -159,18 +162,89 @@ export function DashboardShell() {
     },
   });
 
-  const investigationMutation = useMutation({
-    mutationFn: (question: string) => runV0Investigation(workspaceId, accessToken, question, 6),
-  });
+  const [timelineEvents, setTimelineEvents] = useState<StreamEventFrame[]>([]);
+  const [activeInvestigationId, setActiveInvestigationId] = useState<string | null>(null);
+  const [lastSequence, setLastSequence] = useState<number>(0);
+  const [streamResult, setStreamResult] = useState<V0InvestigationResponse | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [isReplaying, setIsReplaying] = useState<boolean>(false);
+
+  async function handleStartStream(question: string) {
+    setIsStreaming(true);
+    setStreamError(null);
+    setStreamResult(null);
+    setTimelineEvents([]);
+    setActiveInvestigationId(null);
+    setLastSequence(0);
+
+    try {
+      const result = await streamV0Investigation(
+        workspaceId,
+        accessToken,
+        question,
+        (frame) => {
+          setTimelineEvents((prev) => [...prev, frame]);
+          setLastSequence((prev) => Math.max(prev, frame.sequence));
+          const invId = frame.payload.investigation_id;
+          if (typeof invId === "string" && invId.length > 0) {
+            setActiveInvestigationId(invId);
+          }
+        },
+        6,
+        "multi_agent",
+      );
+      if (result) {
+        setStreamResult(result);
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : "Investigation stream interrupted.");
+    } finally {
+      setIsStreaming(false);
+    }
+  }
+
+  async function handleReplayEvents() {
+    if (!activeInvestigationId || !accessToken) {
+      return;
+    }
+    setIsReplaying(true);
+    setStreamError(null);
+    try {
+      const snapshot = await fetchInvestigationEvents(
+        workspaceId,
+        activeInvestigationId,
+        lastSequence,
+        accessToken,
+      );
+      if (snapshot.events.length > 0) {
+        const mapped: StreamEventFrame[] = snapshot.events.map((ev) => ({
+          sequence: ev.sequence,
+          eventType: ev.event_type,
+          payload: ev.event_payload,
+        }));
+        setTimelineEvents((prev) => [...prev, ...mapped]);
+        const maxSeq = Math.max(...snapshot.events.map((ev) => ev.sequence));
+        setLastSequence((prev) => Math.max(prev, maxSeq));
+      }
+      if (snapshot.result_payload) {
+        setStreamResult(snapshot.result_payload);
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : "Event replay failed.");
+    } finally {
+      setIsReplaying(false);
+    }
+  }
 
   function handleInvestigationSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = queryInput.trim();
-    if (trimmed.length < 3 || !accessToken) {
+    if (trimmed.length < 3 || !accessToken || isStreaming) {
       return;
     }
     setActiveTab("investigations");
-    investigationMutation.mutate(trimmed);
+    void handleStartStream(trimmed);
   }
 
   if (authLoading) {
@@ -610,15 +684,15 @@ export function DashboardShell() {
                 />
                 <button
                   type="submit"
-                  disabled={investigationMutation.isPending || queryInput.trim().length < 3}
+                  disabled={isStreaming || queryInput.trim().length < 3}
                   className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {investigationMutation.isPending ? (
+                  {isStreaming ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <Search className="h-4 w-4" />
                   )}
-                  {investigationMutation.isPending ? "Retrieving Evidence..." : "Run Investigation"}
+                  {isStreaming ? "Streaming Progress..." : "Run Investigation"}
                 </button>
               </div>
 
@@ -637,21 +711,76 @@ export function DashboardShell() {
               </div>
             </form>
 
-            {investigationMutation.isError && (
-              <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
-                <p className="font-semibold">Investigation failed</p>
-                <p className="mt-1 text-xs">{investigationMutation.error.message}</p>
+            {/* Live SSE Execution Timeline */}
+            {timelineEvents.length > 0 && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    Live Execution Timeline (SSE)
+                  </p>
+                  {activeInvestigationId && (
+                    <span className="font-mono text-[11px] text-slate-500">
+                      run: {activeInvestigationId.slice(0, 8)}... · seq #{lastSequence}
+                    </span>
+                  )}
+                </div>
+                <ol className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {timelineEvents.map((ev) => {
+                    const agentLabel =
+                      typeof ev.payload.agent === "string" ? ev.payload.agent : ev.eventType;
+                    return (
+                      <li
+                        key={`${ev.sequence}-${ev.eventType}`}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700"
+                      >
+                        <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                        <span className="font-mono">#{ev.sequence}</span>
+                        <span>{agentLabel}</span>
+                      </li>
+                    );
+                  })}
+                  {isStreaming && (
+                    <li className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Running...
+                    </li>
+                  )}
+                </ol>
               </div>
             )}
 
-            {investigationMutation.isIdle && (
+            {streamError && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+                <div>
+                  <p className="font-semibold">Investigation stream interrupted</p>
+                  <p className="mt-1 text-xs">{streamError}</p>
+                </div>
+                {activeInvestigationId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleReplayEvents()}
+                    disabled={isReplaying}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-60"
+                  >
+                    {isReplaying ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    Reconnect / Replay Events
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!isStreaming && !streamResult && !streamError && (
               <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-5 text-center text-sm text-slate-500">
-                Submit a question above to inspect grounded SQL metrics and Hybrid RAG support
-                ticket citations for this workspace.
+                Submit a question above to stream live multi-agent progress and inspect grounded
+                SQL metrics + Hybrid RAG support ticket citations.
               </div>
             )}
 
-            {investigationMutation.isSuccess && (
+            {streamResult && (
               <div className="space-y-6 pt-2">
                 {/* Multi-Agent Synthesis Card */}
                 <div className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/40 p-5">
@@ -659,31 +788,55 @@ export function DashboardShell() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white">
                         <Sparkles className="h-3.5 w-3.5" />
-                        {formatRouteLabel(investigationMutation.data.route)}
+                        {formatRouteLabel(streamResult.route)}
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                          investigationMutation.data.validation_passed
+                          streamResult.validation_passed
                             ? "bg-emerald-100 text-emerald-800"
                             : "bg-amber-100 text-amber-800"
                         }`}
                       >
                         <ShieldCheck className="h-3.5 w-3.5" />
-                        {investigationMutation.data.validation_passed
+                        {streamResult.validation_passed
                           ? "Validated"
                           : "Validated with warnings"}
                       </span>
                     </div>
                     <span className="font-mono text-[11px] text-slate-500">
-                      thread: {investigationMutation.data.thread_id}
+                      thread: {streamResult.thread_id}
                     </span>
                   </div>
+
+                  {/* Execution Trace Strip */}
+                  {streamResult.execution_trace && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-[11px] text-slate-600">
+                      <span>mode: {streamResult.execution_trace.execution_mode ?? "multi_agent"}</span>
+                      <span>·</span>
+                      <span>exit: {streamResult.execution_trace.loop_exit_reason ?? "passed"}</span>
+                      <span>·</span>
+                      <span>llm_calls: {streamResult.execution_trace.llm_calls.count}</span>
+                      <span>·</span>
+                      <span>retries: {streamResult.execution_trace.synthesis_retries ?? 0}</span>
+                      <span>·</span>
+                      <span>latency: {streamResult.execution_trace.total_latency_ms.toFixed(0)}ms</span>
+                      {streamResult.execution_trace.frozen_nodes_reused &&
+                        streamResult.execution_trace.frozen_nodes_reused.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              reused: {streamResult.execution_trace.frozen_nodes_reused.join(",")}
+                            </span>
+                          </>
+                        )}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                       Agents Executed:
                     </span>
-                    {investigationMutation.data.agents_executed.map((agentName, idx) => (
+                    {streamResult.agents_executed.map((agentName, idx) => (
                       <span
                         key={`${agentName}-${idx}`}
                         className="rounded border border-indigo-200 bg-white px-2 py-0.5 font-mono text-[11px] text-indigo-800"
@@ -696,7 +849,7 @@ export function DashboardShell() {
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">Executive Summary</h3>
                     <p className="mt-1 text-sm leading-relaxed text-slate-700">
-                      {investigationMutation.data.synthesis.executive_summary}
+                      {streamResult.synthesis.executive_summary}
                     </p>
                   </div>
 
@@ -706,7 +859,7 @@ export function DashboardShell() {
                         Key Findings
                       </h4>
                       <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-slate-700">
-                        {investigationMutation.data.synthesis.key_findings.map((finding) => (
+                        {streamResult.synthesis.key_findings.map((finding) => (
                           <li key={finding}>{finding}</li>
                         ))}
                       </ul>
@@ -717,7 +870,7 @@ export function DashboardShell() {
                         Hypotheses (Non-Causal)
                       </h4>
                       <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-slate-700">
-                        {investigationMutation.data.synthesis.hypotheses.map((hyp) => (
+                        {streamResult.synthesis.hypotheses.map((hyp) => (
                           <li key={hyp}>{hyp}</li>
                         ))}
                       </ul>
@@ -728,19 +881,19 @@ export function DashboardShell() {
                         Recommended Actions
                       </h4>
                       <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-slate-700">
-                        {investigationMutation.data.synthesis.recommended_actions.map((action) => (
+                        {streamResult.synthesis.recommended_actions.map((action) => (
                           <li key={action}>{action}</li>
                         ))}
                       </ul>
                     </div>
                   </div>
 
-                  {investigationMutation.data.synthesis.cited_evidence_ids.length > 0 && (
+                  {streamResult.synthesis.cited_evidence_ids.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
                       <span className="text-[11px] font-semibold text-slate-500">
                         Cited Evidence IDs:
                       </span>
-                      {investigationMutation.data.synthesis.cited_evidence_ids.map((evId) => (
+                      {streamResult.synthesis.cited_evidence_ids.map((evId) => (
                         <span
                           key={evId}
                           className="rounded bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] text-slate-700"
@@ -751,11 +904,11 @@ export function DashboardShell() {
                     </div>
                   )}
 
-                  {investigationMutation.data.validation_warnings.length > 0 && (
+                  {streamResult.validation_warnings.length > 0 && (
                     <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
                       <p className="font-semibold">Validation Warnings</p>
                       <ul className="mt-1 list-disc space-y-1 pl-4">
-                        {investigationMutation.data.validation_warnings.map((warning) => (
+                        {streamResult.validation_warnings.map((warning) => (
                           <li key={warning}>{warning}</li>
                         ))}
                       </ul>
@@ -770,7 +923,7 @@ export function DashboardShell() {
                       Quantitative Evidence (POC-06 Governed SQL)
                     </h3>
                     <span className="text-xs text-slate-500">
-                      provenance: {investigationMutation.data.provenance}
+                      provenance: {streamResult.provenance}
                     </span>
                   </div>
                   <div className="overflow-x-auto rounded-lg border border-slate-200">
@@ -785,7 +938,7 @@ export function DashboardShell() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 bg-white">
-                        {investigationMutation.data.metrics_evidence.map((item) => (
+                        {streamResult.metrics_evidence.map((item) => (
                           <tr key={item.evidence_id}>
                             <td className="px-3.5 py-2.5 font-medium text-slate-900">
                               {item.metric}
@@ -814,18 +967,18 @@ export function DashboardShell() {
                       Qualitative Customer Feedback Evidence (POC-07 Hybrid RAG)
                     </h3>
                     <span className="text-xs text-slate-500">
-                      {investigationMutation.data.feedback_evidence.length} citations returned
+                      {streamResult.feedback_evidence.length} citations returned
                     </span>
                   </div>
 
-                  {investigationMutation.data.feedback_evidence.length === 0 ? (
+                  {streamResult.feedback_evidence.length === 0 ? (
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
                       No matching support tickets retrieved for this workspace. Ensure demo data is
                       seeded before running Hybrid RAG queries.
                     </div>
                   ) : (
                     <div className="grid gap-3 md:grid-cols-2">
-                      {investigationMutation.data.feedback_evidence.map((hit) => (
+                      {streamResult.feedback_evidence.map((hit) => (
                         <article
                           key={hit.ticket_id}
                           className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-4"
@@ -866,7 +1019,7 @@ export function DashboardShell() {
                     Limitations &amp; Evidence Grounding Notice
                   </p>
                   <ul className="mt-1.5 list-disc space-y-1 pl-5">
-                    {investigationMutation.data.limitations.map((limitation) => (
+                    {streamResult.limitations.map((limitation) => (
                       <li key={limitation}>{limitation}</li>
                     ))}
                   </ul>

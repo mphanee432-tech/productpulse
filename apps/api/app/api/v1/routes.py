@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Annotated
+from collections.abc import Iterator
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from langchain_core.runnables import RunnableConfig
 
 from app.api.v1.schemas import (
     DemoSeedResponse,
@@ -31,6 +34,13 @@ from app.core.auth import (
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
 from app.db.rls_poc import apply_rls_poc_migration, tenant_scoped_cursor
+from app.db.run_events import (
+    PostgresRunEventStore,
+    RunEventsSnapshot,
+    RunEventStore,
+    apply_investigation_events_migration,
+    format_sse_frame,
+)
 from app.integrations.embeddings.gemini_embedding import (
     EmbeddingAdapter,
     EmbeddingAdapterError,
@@ -40,10 +50,17 @@ from app.integrations.embeddings.gemini_embedding import (
 )
 from app.integrations.llm.fallback_adapter import FallbackModelAdapter
 from app.integrations.llm.fallback_config import load_fallback_settings
+from app.observability.langfuse_tracer import LangfuseTracer
 from app.orchestration.checkpoint_poc import open_postgres_checkpointer
 from app.orchestration.investigation_graph import (
     StructuredModelAdapter,
+    build_investigation_graph,
     run_v0_investigation_graph,
+)
+from app.orchestration.investigation_state import (
+    LIST_RESET_SENTINEL,
+    ExecutionMode,
+    InvestigationState,
 )
 from app.retrieval.hybrid_rag import RetrievedEvidence
 from app.seed.taskflow_seed import (
@@ -127,6 +144,18 @@ def get_embedding_adapter() -> EmbeddingAdapter:
         ) from exc
 
 
+def get_run_event_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> RunEventStore:
+    """Provide the RLS-scoped PostgreSQL run-event store (overridable in unit tests)."""
+    return PostgresRunEventStore(db_url)
+
+
+def get_langfuse_tracer() -> LangfuseTracer:
+    """Provide the fail-open Langfuse tracer (no-op when keys are unset)."""
+    return LangfuseTracer()
+
+
 def _inspect_seeded_workspace(
     db_url: str,
     workspace_id: uuid.UUID,
@@ -189,6 +218,7 @@ def seed_demo_workspace(
     apply_rls_poc_migration(db_url)
     apply_taskflow_migration(db_url)
     apply_auth_migration(db_url)
+    apply_investigation_events_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -313,54 +343,15 @@ def get_workspace_metrics(
     )
 
 
-@router.post(
-    "/workspaces/{workspace_id}/investigations/v0",
-    response_model=V0InvestigationResponse,
-)
-def run_v0_investigation(
-    body: V0InvestigationRequest,
-    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_investigation_role)],
-    db_url: Annotated[str, Depends(get_database_url)],
-    checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
-    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
-    embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
+def _build_investigation_response(
+    *,
+    final_state: dict[str, Any],
+    thread_id: str,
+    cleaned_query: str,
+    workspace_id: uuid.UUID,
+    default_execution_mode: ExecutionMode,
+    total_latency_ms: float,
 ) -> V0InvestigationResponse:
-    """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
-    workspace_id = auth_ctx.workspace_id
-    cleaned_query = body.query.strip()
-    if len(cleaned_query) < 3:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Query must contain at least 3 non-whitespace characters.",
-        )
-
-    thread_id = f"v0-inv-{uuid.uuid4()}"
-    start_time = time.perf_counter()
-
-    try:
-        with open_postgres_checkpointer(checkpoint_db_url, run_setup=True) as checkpointer:
-            final_state = run_v0_investigation_graph(
-                db_url=db_url,
-                workspace_id=workspace_id,
-                query=cleaned_query,
-                model_adapter=model_adapter,
-                embedding_adapter=embedding_adapter,
-                checkpointer=checkpointer,
-                thread_id=thread_id,
-                dataset_version=DEFAULT_DATASET_VERSION,
-                top_k=body.top_k,
-                execution_mode=body.execution_mode,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI provider failed during multi-agent investigation.",
-        ) from exc
-
-    total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-
     merged = final_state.get("merged_evidence") or []
     metrics_evidence = [
         EvidenceItem.model_validate(item)
@@ -395,7 +386,7 @@ def run_v0_investigation(
     outcome = final_state.get("outcome", "COMPLETED")
     loop_exit_reason = final_state.get("loop_exit_reason", "passed")
     synthesis_retries = int(final_state.get("synthesis_retries", 0))
-    execution_mode = final_state.get("execution_mode", body.execution_mode)
+    execution_mode = final_state.get("execution_mode", default_execution_mode)
     frozen_nodes_reused = [str(n) for n in final_state.get("frozen_nodes_reused", [])]
 
     execution_trace = ExecutionTraceSummary(
@@ -434,3 +425,278 @@ def run_v0_investigation(
         limitations=[str(lim) for lim in final_state.get("limitations", [])],
         execution_trace=execution_trace,
     )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/investigations/v0",
+    response_model=V0InvestigationResponse,
+)
+def run_v0_investigation(
+    body: V0InvestigationRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_investigation_role)],
+    db_url: Annotated[str, Depends(get_database_url)],
+    checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+    embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
+    tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
+) -> V0InvestigationResponse:
+    """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
+    workspace_id = auth_ctx.workspace_id
+    cleaned_query = body.query.strip()
+    if len(cleaned_query) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query must contain at least 3 non-whitespace characters.",
+        )
+
+    thread_id = f"v0-inv-{uuid.uuid4()}"
+    start_time = time.perf_counter()
+
+    try:
+        with open_postgres_checkpointer(checkpoint_db_url, run_setup=True) as checkpointer:
+            final_state = run_v0_investigation_graph(
+                db_url=db_url,
+                workspace_id=workspace_id,
+                query=cleaned_query,
+                model_adapter=model_adapter,
+                embedding_adapter=embedding_adapter,
+                checkpointer=checkpointer,
+                thread_id=thread_id,
+                dataset_version=DEFAULT_DATASET_VERSION,
+                top_k=body.top_k,
+                execution_mode=body.execution_mode,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during multi-agent investigation.",
+        ) from exc
+
+    total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+    response = _build_investigation_response(
+        final_state=dict(final_state),
+        thread_id=thread_id,
+        cleaned_query=cleaned_query,
+        workspace_id=workspace_id,
+        default_execution_mode=body.execution_mode,
+        total_latency_ms=total_latency_ms,
+    )
+    tracer.record_investigation(
+        investigation_id=thread_id,
+        workspace_id=str(workspace_id),
+        query=cleaned_query,
+        execution_trace=response.execution_trace,
+    )
+    return response
+
+
+@router.post("/workspaces/{workspace_id}/investigations/v0/stream")
+def stream_v0_investigation(
+    body: V0InvestigationRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_investigation_role)],
+    db_url: Annotated[str, Depends(get_database_url)],
+    checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+    embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
+) -> StreamingResponse:
+    """Stream live V0 investigation progress via SSE and persist ordered events for replay."""
+    workspace_id = auth_ctx.workspace_id
+    cleaned_query = body.query.strip()
+    if len(cleaned_query) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query must contain at least 3 non-whitespace characters.",
+        )
+
+    investigation_id = uuid.uuid4()
+    thread_id = f"v0-inv-{investigation_id}"
+
+    def _event_generator() -> Iterator[str]:
+        seq = 0
+        start_time = time.perf_counter()
+
+        def _emit(event_type: str, payload: dict[str, Any]) -> str:
+            nonlocal seq
+            seq += 1
+            event_store.append_event(
+                investigation_id=investigation_id,
+                workspace_id=workspace_id,
+                sequence=seq,
+                event_type=event_type,
+                event_payload=payload,
+            )
+            return format_sse_frame(seq, event_type, payload)
+
+        event_store.create_run(
+            investigation_id=investigation_id,
+            workspace_id=workspace_id,
+            created_by=auth_ctx.user.user_id,
+            query=cleaned_query,
+            execution_mode=body.execution_mode,
+            status="RUNNING",
+        )
+        yield _emit(
+            "investigation_started",
+            {
+                "investigation_id": str(investigation_id),
+                "thread_id": thread_id,
+                "execution_mode": body.execution_mode,
+            },
+        )
+
+        try:
+            with open_postgres_checkpointer(checkpoint_db_url, run_setup=True) as checkpointer:
+                graph = build_investigation_graph(
+                    db_url=db_url,
+                    model_adapter=model_adapter,
+                    embedding_adapter=embedding_adapter,
+                    checkpointer=checkpointer,
+                )
+                config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+                initial_state: InvestigationState = {
+                    "thread_id": thread_id,
+                    "workspace_id": str(workspace_id),
+                    "dataset_version": DEFAULT_DATASET_VERSION,
+                    "query": cleaned_query,
+                    "top_k": body.top_k,
+                    "execution_mode": body.execution_mode,
+                    "started_at_monotonic": time.monotonic(),
+                    "synthesis_retries": 0,
+                    "llm_call_count": 0,
+                    "failure_signatures": [],
+                    "dead_ends": [],
+                    "last_feedback": None,
+                    "should_retry_synthesis": False,
+                    "frozen_nodes_reused": [LIST_RESET_SENTINEL],
+                    "agents_executed": [],
+                    "step_events": [],
+                    "tool_traces": [],
+                    "llm_traces": [],
+                    "merged_evidence": [],
+                }
+
+                for update in graph.stream(initial_state, config=config, stream_mode="updates"):
+                    if not isinstance(update, dict):
+                        continue
+                    for node_name, node_output in update.items():
+                        node_dict = node_output if isinstance(node_output, dict) else {}
+                        if node_name in {
+                            "supervisor",
+                            "analytics_agent",
+                            "feedback_agent",
+                            "single_agent_worker",
+                            "synthesize_answer",
+                        }:
+                            yield _emit(
+                                "agent_completed",
+                                {
+                                    "investigation_id": str(investigation_id),
+                                    "agent": node_name,
+                                    "route": node_dict.get("route"),
+                                    "step_events": list(node_dict.get("step_events") or []),
+                                },
+                            )
+                        elif node_name == "validate_output":
+                            yield _emit(
+                                "validation_completed",
+                                {
+                                    "investigation_id": str(investigation_id),
+                                    "passed": bool(node_dict.get("validation_passed", False)),
+                                    "outcome": node_dict.get("outcome"),
+                                    "loop_exit_reason": node_dict.get("loop_exit_reason"),
+                                    "synthesis_retries": int(
+                                        node_dict.get("synthesis_retries", 0)
+                                    ),
+                                },
+                            )
+
+                final_snapshot = graph.get_state(config)
+                final_state = dict(final_snapshot.values)
+
+            total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            response = _build_investigation_response(
+                final_state=final_state,
+                thread_id=thread_id,
+                cleaned_query=cleaned_query,
+                workspace_id=workspace_id,
+                default_execution_mode=body.execution_mode,
+                total_latency_ms=total_latency_ms,
+            )
+            result_dict = response.model_dump()
+            event_store.complete_run(
+                investigation_id=investigation_id,
+                workspace_id=workspace_id,
+                status=response.outcome,
+                result_payload=result_dict,
+            )
+            tracer.record_investigation(
+                investigation_id=str(investigation_id),
+                workspace_id=str(workspace_id),
+                query=cleaned_query,
+                execution_trace=response.execution_trace,
+            )
+            yield _emit(
+                "investigation_completed",
+                {
+                    "investigation_id": str(investigation_id),
+                    "outcome": response.outcome,
+                    "result": result_dict,
+                },
+            )
+        except Exception as exc:
+            error_code = (
+                "AI_PROVIDER_ERROR"
+                if isinstance(exc, (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError))
+                else "INVESTIGATION_FAILED"
+            )
+            event_store.complete_run(
+                investigation_id=investigation_id,
+                workspace_id=workspace_id,
+                status="FAILED",
+                result_payload=None,
+            )
+            yield _emit(
+                "investigation_error",
+                {
+                    "investigation_id": str(investigation_id),
+                    "code": error_code,
+                    "message": "Investigation execution failed. Please retry.",
+                },
+            )
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/investigations/{investigation_id}/events",
+    response_model=RunEventsSnapshot,
+)
+def replay_investigation_events(
+    investigation_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    after_sequence: Annotated[int, Query(ge=0)] = 0,
+) -> RunEventsSnapshot:
+    """Replay persisted SSE events with `sequence > after_sequence` for disconnect recovery."""
+    snapshot = event_store.get_events_after(
+        investigation_id=investigation_id,
+        workspace_id=auth_ctx.workspace_id,
+        after_sequence=after_sequence,
+    )
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Investigation run not found in this workspace.",
+        )
+    return snapshot

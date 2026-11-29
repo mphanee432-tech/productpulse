@@ -205,20 +205,120 @@ export async function fetchWorkspaceMetrics(
   return parseJsonOrThrow<WorkspaceMetricsResponse>(response);
 }
 
-export async function runV0Investigation(
+export interface StreamEventFrame {
+  sequence: number;
+  eventType: string;
+  payload: Record<string, unknown>;
+}
+
+export interface RunEventRecord {
+  sequence: number;
+  event_type: string;
+  event_payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface RunEventsSnapshot {
+  investigation_id: string;
+  workspace_id: string;
+  status: string;
+  events: RunEventRecord[];
+  result_payload: V0InvestigationResponse | null;
+}
+
+export async function fetchInvestigationEvents(
+  workspaceId: string,
+  investigationId: string,
+  afterSequence: number,
+  accessToken: string,
+): Promise<RunEventsSnapshot> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/${investigationId}/events?after_sequence=${afterSequence}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+    },
+  );
+  return parseJsonOrThrow<RunEventsSnapshot>(response);
+}
+
+export async function streamV0Investigation(
   workspaceId: string,
   accessToken: string,
   query: string,
+  onEvent: (frame: StreamEventFrame) => void,
   topK = 6,
   executionMode: ExecutionMode = "multi_agent",
-): Promise<V0InvestigationResponse> {
+): Promise<V0InvestigationResponse | null> {
   const response = await fetch(
-    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/v0`,
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/v0/stream`,
     {
       method: "POST",
-      headers: buildAuthHeaders(accessToken, true),
+      headers: {
+        ...buildAuthHeaders(accessToken, true),
+        Accept: "text/event-stream",
+      },
       body: JSON.stringify({ query, top_k: topK, execution_mode: executionMode }),
     },
   );
-  return parseJsonOrThrow<V0InvestigationResponse>(response);
+
+  if (!response.ok) {
+    await parseJsonOrThrow<unknown>(response);
+  }
+  if (!response.body) {
+    throw new Error("Streaming response body is unavailable.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalResult: V0InvestigationResponse | null = null;
+
+  const processBlock = (block: string) => {
+    const trimmed = block.trim();
+    if (!trimmed) {
+      return;
+    }
+    let sequence = 0;
+    let eventType = "message";
+    let dataRaw = "";
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.startsWith("id:")) {
+        sequence = Number.parseInt(line.slice(3).trim(), 10) || 0;
+      } else if (line.startsWith("event:")) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataRaw += line.slice(5).trim();
+      }
+    }
+    if (!dataRaw) {
+      return;
+    }
+    const payload = JSON.parse(dataRaw) as Record<string, unknown>;
+    onEvent({ sequence, eventType, payload });
+    if (eventType === "investigation_completed" && payload.result) {
+      finalResult = payload.result as V0InvestigationResponse;
+    } else if (eventType === "investigation_error") {
+      const msg =
+        typeof payload.message === "string" ? payload.message : "Investigation stream failed.";
+      throw new Error(msg);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      processBlock(part);
+    }
+  }
+  if (buffer.trim().length > 0) {
+    processBlock(buffer);
+  }
+  return finalResult;
 }

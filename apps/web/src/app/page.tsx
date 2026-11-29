@@ -1,5 +1,5 @@
-import { DashboardShell } from "@/components/dashboard-shell";
+import { ClientDashboardLoader } from "@/components/client-dashboard-loader";
 
 export default function HomePage() {
-  return <DashboardShell />;
+  return <ClientDashboardLoader />;
 }
