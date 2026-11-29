@@ -25,6 +25,7 @@ import {
   DEMO_WORKSPACE_ID,
   fetchInvestigationEvents,
   fetchWorkspaceMetrics,
+  getApiBaseUrl,
   seedDemoWorkspace,
   streamV0Investigation,
   type EvidenceItem,
@@ -554,9 +555,9 @@ export function DashboardShell() {
                 <p className="font-semibold">Unable to load workspace metrics</p>
                 <p className="mt-1 text-xs">{metricsQuery.error.message}</p>
                 <p className="mt-2 text-xs text-rose-700">
-                  Confirm FastAPI is running on{" "}
-                  <code className="rounded bg-rose-100 px-1 py-0.5">http://127.0.0.1:8000</code>{" "}
-                  and click &ldquo;Seed / Verify Demo Data&rdquo;.
+                  Check that the configured FastAPI endpoint is reachable at{" "}
+                  <code className="rounded bg-rose-100 px-1 py-0.5">{getApiBaseUrl()}</code>{" "}
+                  then retry &ldquo;Seed / Verify Demo Data&rdquo;.
                 </p>
               </div>
             )}
