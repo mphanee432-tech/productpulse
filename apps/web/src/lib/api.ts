@@ -590,3 +590,111 @@ export async function fetchWorkspaceFeedbackThemes(
   );
   return parseJsonOrThrow<FeedbackThemesResponse>(response);
 }
+
+export interface MetricDefinition {
+  metric_id: string;
+  display_name: string;
+  business_purpose: string;
+  formula: string;
+  numerator: string;
+  denominator: string;
+  grain: string;
+  version: string;
+  missing_data_behaviour: string;
+}
+
+export interface AnalyticsKpiSummary {
+  active_accounts: number | null;
+  churned_accounts: number | null;
+  eligible_accounts: number | null;
+  mrr: number | null;
+  arr: number | null;
+  logo_churn_pct: number | null;
+  customer_retention_pct: number | null;
+  mrr_delta_pct: number | null;
+}
+
+export interface MonthlyAnalyticsPoint {
+  period_month: string;
+  mrr: number;
+  arr: number;
+  active_accounts: number;
+  churned_accounts: number;
+  overall_churn_pct: number | null;
+  overall_retention_pct: number | null;
+  enterprise_churn_pct: number | null;
+}
+
+export interface SegmentAnalyticsRow {
+  segment: string;
+  active_accounts: number;
+  churned_accounts: number;
+  eligible_accounts: number;
+  mrr: number;
+  arr: number;
+  logo_churn_pct: number | null;
+  customer_retention_pct: number | null;
+}
+
+export interface FeatureAdoptionRow {
+  event_name: string;
+  display_name: string;
+  is_error_event: boolean;
+  event_count: number;
+  distinct_customers: number;
+  eligible_customers: number;
+  adoption_pct: number | null;
+}
+
+export interface FunnelStageRow {
+  stage_id: string;
+  stage_name: string;
+  description: string;
+  customer_count: number;
+  conversion_from_start_pct: number | null;
+  step_conversion_pct: number | null;
+}
+
+export interface WorkspaceAnalyticsResponse {
+  workspace_id: string;
+  has_business_metrics: boolean;
+  provenance: "synthetic" | "real_world" | "unavailable";
+  selected_period: string | null;
+  selected_segment: string | null;
+  available_periods: string[];
+  available_segments: string[];
+  kpis: AnalyticsKpiSummary;
+  monthly_trends: MonthlyAnalyticsPoint[];
+  segment_comparison: SegmentAnalyticsRow[];
+  feature_adoption: FeatureAdoptionRow[];
+  funnel_stages: FunnelStageRow[];
+  metric_definitions: MetricDefinition[];
+  limitations: string[];
+}
+
+export interface AnalyticsParams {
+  periodMonth?: string;
+  segment?: string;
+}
+
+export async function fetchWorkspaceAnalytics(
+  workspaceId: string,
+  params: AnalyticsParams,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceAnalyticsResponse> {
+  const qs = new URLSearchParams();
+  if (params.periodMonth) qs.set("period_month", params.periodMonth);
+  if (params.segment) qs.set("segment", params.segment);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/analytics${suffix}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<WorkspaceAnalyticsResponse>(response);
+}

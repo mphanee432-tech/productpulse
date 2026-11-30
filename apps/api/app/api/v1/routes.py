@@ -26,6 +26,7 @@ from app.api.v1.schemas import (
     MonthlyChurnPoint,
     V0InvestigationRequest,
     V0InvestigationResponse,
+    WorkspaceAnalyticsResponse,
     WorkspaceDetailResponse,
     WorkspaceKpiSummary,
     WorkspaceListResponse,
@@ -45,6 +46,7 @@ from app.core.auth import (
 )
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
+from app.db.analytics import AnalyticsStore, PostgresAnalyticsStore
 from app.db.feedback import FeedbackStore, PostgresFeedbackStore
 from app.db.ingestion import (
     IngestionJobRecord,
@@ -211,6 +213,13 @@ def get_feedback_store(
 ) -> FeedbackStore:
     """Provide the RLS-scoped read-only PostgreSQL feedback store (overridable in unit tests)."""
     return PostgresFeedbackStore(db_url)
+
+
+def get_analytics_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> AnalyticsStore:
+    """Provide the RLS-scoped read-only PostgreSQL analytics store (overridable in unit tests)."""
+    return PostgresAnalyticsStore(db_url)
 
 
 def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
@@ -472,6 +481,21 @@ def get_workspace_feedback_themes(
 ) -> FeedbackThemesResponse:
     """Return deterministic SQL feedback breakdowns and feature requests at $0 LLM cost."""
     return feedback_store.get_themes(workspace_id=auth_ctx.workspace_id)
+
+
+@router.get("/workspaces/{workspace_id}/analytics", response_model=WorkspaceAnalyticsResponse)
+def get_workspace_analytics(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    analytics_store: Annotated[AnalyticsStore, Depends(get_analytics_store)],
+    period_month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    segment: str | None = Query(default=None, max_length=40),
+) -> WorkspaceAnalyticsResponse:
+    """Return governed read-only Product Analytics (MRR, ARR, churn, retention, adoption, funnel)."""
+    return analytics_store.get_workspace_analytics(
+        workspace_id=auth_ctx.workspace_id,
+        period_month=period_month,
+        segment=segment,
+    )
 
 
 @router.post("/demo/seed", response_model=DemoSeedResponse)

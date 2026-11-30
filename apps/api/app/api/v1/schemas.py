@@ -7,6 +7,27 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.auth import WorkspaceRole
+from app.db.analytics import (
+    AnalyticsKpiSummary as AnalyticsKpiSummary,
+)
+from app.db.analytics import (
+    FeatureAdoptionRow as FeatureAdoptionRow,
+)
+from app.db.analytics import (
+    FunnelStageRow as FunnelStageRow,
+)
+from app.db.analytics import (
+    MetricDefinition as MetricDefinition,
+)
+from app.db.analytics import (
+    MonthlyAnalyticsPoint as MonthlyAnalyticsPoint,
+)
+from app.db.analytics import (
+    SegmentAnalyticsRow as SegmentAnalyticsRow,
+)
+from app.db.analytics import (
+    WorkspaceAnalyticsResponse as WorkspaceAnalyticsResponse,
+)
 from app.db.feedback import (
     FeedbackCountBucket as FeedbackCountBucket,
 )
