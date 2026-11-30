@@ -7,6 +7,18 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.auth import WorkspaceRole
+from app.db.feedback import (
+    FeedbackCountBucket as FeedbackCountBucket,
+)
+from app.db.feedback import (
+    FeedbackListResponse as FeedbackListResponse,
+)
+from app.db.feedback import (
+    FeedbackRecordItem as FeedbackRecordItem,
+)
+from app.db.feedback import (
+    FeedbackThemesResponse as FeedbackThemesResponse,
+)
 from app.db.ingestion import DataSourceRecord, IngestionJobRecord
 from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (

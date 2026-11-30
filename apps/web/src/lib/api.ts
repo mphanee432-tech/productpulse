@@ -490,3 +490,103 @@ export async function syncGitHubSource(
   );
   return parseJsonOrThrow<IngestionRunResponse>(response);
 }
+
+export interface FeedbackRecordItem {
+  id: string;
+  subject: string;
+  body: string;
+  excerpt: string;
+  category: string;
+  severity: string;
+  sentiment: string;
+  segment: string;
+  provenance: DataProvenance;
+  customer_id: string | null;
+  customer_name: string | null;
+  external_id: string | null;
+  source_url: string | null;
+  source_ref: string;
+  created_at: string;
+}
+
+export interface FeedbackCountBucket {
+  label: string;
+  record_count: number;
+  distinct_customer_count: number;
+}
+
+export interface FeedbackListResponse {
+  workspace_id: string;
+  items: FeedbackRecordItem[];
+  total_count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  applied_filters: Record<string, string | null>;
+}
+
+export interface FeedbackThemesResponse {
+  workspace_id: string;
+  total_records: number;
+  distinct_customers: number;
+  records_without_customer_id: number;
+  by_category: FeedbackCountBucket[];
+  by_sentiment: FeedbackCountBucket[];
+  by_segment: FeedbackCountBucket[];
+  by_provenance: FeedbackCountBucket[];
+  top_feature_requests: FeedbackRecordItem[];
+  counting_rules: string[];
+  limitations: string[];
+}
+
+export interface FeedbackFilters {
+  q?: string;
+  category?: string;
+  sentiment?: string;
+  segment?: string;
+  provenance?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchWorkspaceFeedback(
+  workspaceId: string,
+  filters: FeedbackFilters,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<FeedbackListResponse> {
+  const params = new URLSearchParams();
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  if (filters.category) params.set("category", filters.category);
+  if (filters.sentiment) params.set("sentiment", filters.sentiment);
+  if (filters.segment) params.set("segment", filters.segment);
+  if (filters.provenance) params.set("provenance", filters.provenance);
+  params.set("limit", String(filters.limit ?? 20));
+  params.set("offset", String(filters.offset ?? 0));
+
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/feedback?${params.toString()}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<FeedbackListResponse>(response);
+}
+
+export async function fetchWorkspaceFeedbackThemes(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<FeedbackThemesResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/feedback/themes`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<FeedbackThemesResponse>(response);
+}

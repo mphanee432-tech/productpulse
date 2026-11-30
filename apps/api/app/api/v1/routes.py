@@ -16,6 +16,8 @@ from app.api.v1.schemas import (
     DataSourceListResponse,
     DemoSeedResponse,
     DemoSeedSummary,
+    FeedbackListResponse,
+    FeedbackThemesResponse,
     GitHubSyncRequest,
     HealthResponse,
     IngestionJobListResponse,
@@ -43,6 +45,7 @@ from app.core.auth import (
 )
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
+from app.db.feedback import FeedbackStore, PostgresFeedbackStore
 from app.db.ingestion import (
     IngestionJobRecord,
     IngestionStore,
@@ -201,6 +204,13 @@ def get_ingestion_store(
 ) -> IngestionStore:
     """Provide the RLS-scoped PostgreSQL ingestion store (overridable in unit tests)."""
     return PostgresIngestionStore(db_url)
+
+
+def get_feedback_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> FeedbackStore:
+    """Provide the RLS-scoped read-only PostgreSQL feedback store (overridable in unit tests)."""
+    return PostgresFeedbackStore(db_url)
 
 
 def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
@@ -428,6 +438,40 @@ def sync_github_issues_source(
             detail={"code": "GITHUB_FETCH_FAILED", "message": str(exc)},
         ) from exc
     return IngestionRunResponse(source=source, job=job)
+
+
+@router.get("/workspaces/{workspace_id}/feedback", response_model=FeedbackListResponse)
+def list_workspace_feedback(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+    q: str | None = Query(default=None, max_length=200),
+    category: str | None = Query(default=None, max_length=80),
+    sentiment: str | None = Query(default=None, max_length=40),
+    segment: str | None = Query(default=None, max_length=80),
+    provenance: str | None = Query(default=None, max_length=40),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> FeedbackListResponse:
+    """List workspace-scoped feedback records with pagination and deterministic filtering."""
+    return feedback_store.list_feedback(
+        workspace_id=auth_ctx.workspace_id,
+        q=q,
+        category=category,
+        sentiment=sentiment,
+        segment=segment,
+        provenance=provenance,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/workspaces/{workspace_id}/feedback/themes", response_model=FeedbackThemesResponse)
+def get_workspace_feedback_themes(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+) -> FeedbackThemesResponse:
+    """Return deterministic SQL feedback breakdowns and feature requests at $0 LLM cost."""
+    return feedback_store.get_themes(workspace_id=auth_ctx.workspace_id)
 
 
 @router.post("/demo/seed", response_model=DemoSeedResponse)
