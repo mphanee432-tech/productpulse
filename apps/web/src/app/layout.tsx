@@ -1,12 +1,13 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { AuthProvider } from "@/components/auth-provider";
 import { QueryProvider } from "@/components/query-provider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "ProductPulse AI — V0 Product Intelligence",
+  title: "ProductPulse AI — Product Intelligence Platform",
   description:
-    "V0 Technical Validation interface for TaskFlow governed analytics (POC-06) and Hybrid RAG evidence retrieval (POC-07).",
+    "Multi-workspace AI Product Intelligence platform with governed analytics, Hybrid RAG, and SSE multi-agent investigations.",
 };
 
 interface RootLayoutProps {
@@ -17,7 +18,9 @@ export default function RootLayout({ children }: RootLayoutProps) {
   return (
     <html lang="en">
       <body className="antialiased">
-        <QueryProvider>{children}</QueryProvider>
+        <QueryProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </QueryProvider>
       </body>
     </html>
   );

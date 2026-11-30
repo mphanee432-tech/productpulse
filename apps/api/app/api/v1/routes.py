@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 
 from app.api.v1.schemas import (
+    CreateWorkspaceRequest,
     DemoSeedResponse,
     DemoSeedSummary,
     HealthResponse,
@@ -19,8 +20,11 @@ from app.api.v1.schemas import (
     MonthlyChurnPoint,
     V0InvestigationRequest,
     V0InvestigationResponse,
+    WorkspaceDetailResponse,
     WorkspaceKpiSummary,
+    WorkspaceListResponse,
     WorkspaceMetricsResponse,
+    WorkspaceSummary,
 )
 from app.core.auth import (
     INVESTIGATION_ALLOWED_ROLES,
@@ -40,6 +44,11 @@ from app.db.run_events import (
     RunEventStore,
     apply_investigation_events_migration,
     format_sse_frame,
+)
+from app.db.workspaces import (
+    PostgresWorkspaceStore,
+    WorkspaceStore,
+    apply_workspace_listing_rls_migration,
 )
 from app.integrations.embeddings.gemini_embedding import (
     EmbeddingAdapter,
@@ -151,6 +160,13 @@ def get_run_event_store(
     return PostgresRunEventStore(db_url)
 
 
+def get_workspace_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> WorkspaceStore:
+    """Provide the RLS-scoped PostgreSQL workspace store (overridable in unit tests)."""
+    return PostgresWorkspaceStore(db_url)
+
+
 def get_langfuse_tracer() -> LangfuseTracer:
     """Provide the fail-open Langfuse tracer (no-op when keys are unset)."""
     return LangfuseTracer()
@@ -204,13 +220,62 @@ def health_check() -> HealthResponse:
     return HealthResponse()
 
 
+@router.get("/workspaces", response_model=WorkspaceListResponse)
+def list_workspaces(
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    workspace_store: Annotated[WorkspaceStore, Depends(get_workspace_store)],
+) -> WorkspaceListResponse:
+    """Return all workspaces where the authenticated user has active membership."""
+    records = workspace_store.list_for_user(user_id=current_user.user_id)
+    return WorkspaceListResponse(
+        workspaces=[WorkspaceSummary.model_validate(rec.model_dump()) for rec in records]
+    )
+
+
+@router.post(
+    "/workspaces",
+    response_model=WorkspaceSummary,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_workspace(
+    body: CreateWorkspaceRequest,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    workspace_store: Annotated[WorkspaceStore, Depends(get_workspace_store)],
+) -> WorkspaceSummary:
+    """Create a workspace and atomically enroll the creator as an active `admin`."""
+    record = workspace_store.create_workspace(
+        creator_user_id=current_user.user_id,
+        name=body.name,
+        workspace_type=body.workspace_type,
+    )
+    return WorkspaceSummary.model_validate(record.model_dump())
+
+
+@router.get("/workspaces/{workspace_id}", response_model=WorkspaceDetailResponse)
+def get_workspace_detail(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    workspace_store: Annotated[WorkspaceStore, Depends(get_workspace_store)],
+) -> WorkspaceDetailResponse:
+    """Return workspace metadata and the current user's active RBAC role."""
+    record = workspace_store.get_workspace(
+        workspace_id=auth_ctx.workspace_id,
+        role=auth_ctx.role,
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Workspace not found.",
+        )
+    return WorkspaceDetailResponse.model_validate(record.model_dump())
+
+
 @router.post("/demo/seed", response_model=DemoSeedResponse)
 def seed_demo_workspace(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     db_url: Annotated[str, Depends(get_database_url)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
 ) -> DemoSeedResponse:
-    """Idempotently apply V0 migrations, enroll the user as demo admin, and seed TaskFlow.
+    """Idempotently apply V0/V1 migrations, enroll the user as demo admin, and seed TaskFlow.
 
     Skips re-seeding if all expected synthetic rows and embeddings already exist
     so repeated clicks do not re-consume Gemini embedding quota.
@@ -219,6 +284,7 @@ def seed_demo_workspace(
     apply_taskflow_migration(db_url)
     apply_auth_migration(db_url)
     apply_investigation_events_migration(db_url)
+    apply_workspace_listing_rls_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,

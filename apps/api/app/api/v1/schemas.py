@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from app.core.auth import WorkspaceRole
+from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (
     ExecutionMode,
     InvestigationOutcome,
@@ -20,6 +22,44 @@ class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     service: str = "productpulse-api"
     version: str = "0.1.0-v0"
+
+
+class WorkspaceSummary(BaseModel):
+    id: str
+    name: str
+    workspace_type: WorkspaceType
+    role: WorkspaceRole
+    created_at: str
+
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str = Field(
+        min_length=2,
+        max_length=80,
+        description="Display name for the workspace (2–80 characters).",
+    )
+    workspace_type: WorkspaceType = Field(
+        default="real_world",
+        description="Workspace data provenance classification ('synthetic' or 'real_world').",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _strip_and_validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Workspace name must be at least 2 non-whitespace characters.")
+        if len(cleaned) > 80:
+            raise ValueError("Workspace name must be at most 80 characters.")
+        return cleaned
+
+
+class WorkspaceDetailResponse(WorkspaceSummary):
+    pass
+
+
+class WorkspaceListResponse(BaseModel):
+    workspaces: list[WorkspaceSummary] = Field(default_factory=list)
 
 
 class DemoSeedSummary(BaseModel):

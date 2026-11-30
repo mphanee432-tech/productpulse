@@ -1,5 +1,25 @@
 export const DEMO_WORKSPACE_ID = "00000000-0000-4000-8000-000000000001";
 
+export type WorkspaceType = "synthetic" | "real_world";
+export type WorkspaceRole = "admin" | "pm" | "analyst" | "viewer";
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  workspace_type: WorkspaceType;
+  role: WorkspaceRole;
+  created_at: string;
+}
+
+export interface WorkspaceListResponse {
+  workspaces: WorkspaceSummary[];
+}
+
+export interface CreateWorkspaceRequest {
+  name: string;
+  workspace_type: WorkspaceType;
+}
+
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
 
 export function getApiBaseUrl(): string {
@@ -182,6 +202,43 @@ function buildAuthHeaders(accessToken: string, includeJson = false): Record<stri
     headers["Content-Type"] = "application/json";
   }
   return headers;
+}
+
+export async function fetchWorkspaces(
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceListResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces`, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+    signal,
+  });
+  return parseJsonOrThrow<WorkspaceListResponse>(response);
+}
+
+export async function createWorkspace(
+  payload: CreateWorkspaceRequest,
+  accessToken: string,
+): Promise<WorkspaceSummary> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces`, {
+    method: "POST",
+    headers: buildAuthHeaders(accessToken, true),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<WorkspaceSummary>(response);
+}
+
+export async function fetchWorkspaceDetail(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceSummary> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}`, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+    signal,
+  });
+  return parseJsonOrThrow<WorkspaceSummary>(response);
 }
 
 export async function seedDemoWorkspace(accessToken: string): Promise<DemoSeedResponse> {

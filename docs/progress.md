@@ -1,11 +1,9 @@
 # ProductPulse AI — Durable Progress Register
 
 ## Goal
-**V0 — Technical Validation (Engineering Complete, 2026-11-30):** Validated and hardened the full V0 vertical slice of ProductPulse AI (`apps/api/` FastAPI + LangGraph + Supabase PostgreSQL/pgvector, and `apps/web/` Next.js) under **Harness -> Loop -> Graph** reliability standards (`HLG-01`–`HLG-04` active):
-- **Phase 1 (Verified):** Harness Optimisation — concise `5,578`-byte `AGENTS.md` map, durable `docs/progress.md`, deterministic guardrail tests (`test_harness_guardrails.py`), typed `ToolResult` runtime contracts, and secret-free `ExecutionTraceSummary` metadata on V0 investigation responses.
-- **Phase 2 (Verified):** Loop Optimisation — structured `ValidationFeedback` (`FAILED / EXPECTED / SAW / WHERE / FENCE / DEAD_ENDS / failure_signature`), bounded synthesis repair loop (no specialist re-runs), deterministic 3-exit router (`passed`, `same_failure_twice`, `retry_cap_reached`, `llm_call_cap_reached`, `deadline_exceeded`), and HLG-03 caps (`max_synthesis_retries=2`, `max_llm_calls=8`, `deadline_seconds=60.0`).
-- **Phase 3 (Verified):** Graph Optimisation — comparable `single_agent` baseline mode (`FR-101`), `FrozenNodeRecord` with deterministic SHA-256 `input_hash` reuse/invalidation, strictly scoped worker contexts, and Early-Start Edge Audit.
-- **V0 Closure Docs (Complete):** `docs/adr/002-hosting-and-deployment-split.md` (Vercel FE + Render BE) and `docs/poc/v0-technical-validation-report.md` (POC-01–12 matrix; POC-08 deferred to V2, POC-12 deferred to V3).
+**V1 — Single-Agent Product Intelligence (In Progress, 2026-11-30):** Building V1 vertical slices on top of the verified V0 foundation (`HLG-01`–`HLG-04` active):
+- **V0 — Technical Validation (Complete):** Harness -> Loop -> Graph passes (`HLG-01`–`HLG-04`), POC-01–07/09/10/11, `FR-101` live benchmark (`7/7`), `docs/adr/002-hosting-and-deployment-split.md`, and `docs/poc/v0-technical-validation-report.md`.
+- **V1 Vertical Slice 1A (M01 — User & Workspace Management, Verified):** Multi-workspace authenticated CRUD APIs (`GET /api/v1/workspaces`, `POST /api/v1/workspaces`, `GET /api/v1/workspaces/{id}`) with fail-closed RLS (`0005_v1_workspace_listing_rls.sql`) and Next.js V1 App Router workspace shell (`/workspace/[id]/{overview,investigations,customers,analytics,sources,settings}`, persistent sidebar, Workspace Switcher, Create Workspace modal, strict TanStack Query cache isolation).
 
 ## Tried
 - **POC-01 & POC-02 (LLM Adapter & Capabilities):** Built `FallbackModelAdapter` (`gemini,nvidia,openrouter` per `ADR-001`) with `.with_fallbacks()`, incomplete-response protection, and verified text, single-turn/multi-turn/parallel tool calling, and structured outputs live (`docs/poc/v0-poc01-02-llm-capability-report.md`).
@@ -20,6 +18,7 @@
 - **POC-10 (SSE Streaming & Replay) & POC-11 (Langfuse Observability) (Verified):** Added `supabase/migrations/0004_v0_investigation_events.sql` (`investigation_runs` + `run_events` with `UNIQUE (investigation_id, sequence)` and `ENABLE` + `FORCE ROW LEVEL SECURITY`), `app/db/run_events.py` (`PostgresRunEventStore` + `InMemoryRunEventStore`), `POST /api/v1/workspaces/{id}/investigations/v0/stream` (`text/event-stream`, ordered persisted events, never streams unvalidated draft conclusions), `GET .../investigations/{id}/events?after_sequence=N` replay endpoint, `langfuse==5.2.0` + fail-open/secret-redacted `LangfuseTracer` (`app/observability/langfuse_tracer.py`), and Next.js `fetch()`+`ReadableStream` live timeline + `ExecutionTraceSummary` strip + "Reconnect / Replay Events" recovery UI. Verified: `ruff` clean, `mypy` 0 issues (42 files), offline `pytest` `101 passed, 28 skipped`, `apps/web/` `tsc --noEmit` + `next build` clean.
 - **POC-09 (Deployment Prep & Hosting Split — Deployed Pending Live Smoke-Test):** Added dynamic `CORS_ALLOWED_ORIGINS` parsing (`parse_cors_origins`), `apps/api/api/index.py`, `apps/api/vercel.json`, and `test_poc09_vercel_prep_unit.py` (`106 passed, 28 skipped` offline). Approved **ADR-002** splitting free-tier hosting to **Vercel (`apps/web`) + Render (`apps/api`)**; both services deployed pending final live cloud smoke-test.
 - **V0 Formal Closure Documentation (Complete):** Created `docs/adr/002-hosting-and-deployment-split.md` and `docs/poc/v0-technical-validation-report.md` consolidating POC-01–12 status (POC-08 → V2, POC-12 → V3), FR-101 measured results, and known limitations.
+- **V1 Vertical Slice 1A — M01 User & Workspace Management (Verified):** Added `supabase/migrations/0005_v1_workspace_listing_rls.sql` (fail-closed `app.current_user_id` SELECT RLS policies for `productpulse_rls_poc`), `apps/api/app/db/workspaces.py` (`PostgresWorkspaceStore` + `InMemoryWorkspaceStore`), authenticated `/api/v1/workspaces` CRUD routes (`GET`, `POST` 201, `GET /{workspace_id}`), and `test_v1_workspaces_unit.py`. Upgraded `apps/web/` to the V1 App Router shell (`/workspace/[id]/{overview,investigations,customers,analytics,sources,settings}`) with shared `AuthProvider`, persistent sidebar, Workspace Switcher (`Synthetic` / `Real-World` badges), Create Workspace modal, root `/` onboarding/redirect, and TanStack Query cache clearing on workspace switch and sign-out. Verified: `ruff` clean, `mypy` 0 issues (43 files), offline `pytest` `110 passed, 28 skipped` (including `test_harness_guardrails.py`), `apps/web/` `tsc --noEmit` + `pnpm run build` clean (`.next` removed).
 
 ## Known
 - **Approved Governance (HLG-01–04):** Explicit PO acceptance for V0 changes (`HLG-01`), same-model clean-context Critic baseline (`HLG-02`), V0 runtime cap of max 2 synthesis retries / max 8 LLM calls / 60s deadline (`HLG-03`), concise `< 10 KB` root `AGENTS.md` map (`HLG-04`).
@@ -40,9 +39,9 @@
 - **Note on Architecture Doc Filename:** The repository file is currently named `docs/architecture/systemdesig.md`.
 
 ## Next
-1. Run live cloud smoke-test on deployed Vercel FE + Render BE (`GET /api/v1/health`, Supabase Auth Sign In, Demo Seed, SSE Investigation) to close POC-09 live verification.
-2. Product Owner sign-off (`HLG-01`) on V0 closure and selection of **V1 Vertical Slice 1** (Recommended: Option 1 — App Shell + Workspace Switcher + Data Ingestion M01/M02 for *TaskFlow* + *PostHog* GitHub issues).
-3. Keep `HLG-01`–`HLG-04` active as standing governance entering V1.
+1. Product Owner acceptance (`HLG-01`) of **V1 Vertical Slice 1A (M01 — User & Workspace Management)** and live cloud smoke-test after applying `0005_v1_workspace_listing_rls.sql` on Supabase.
+2. Start **V1 Vertical Slice 1B (M02 — Data Ingestion)**: CSV upload (`customers` / `support_tickets`) and *PostHog* GitHub issues ingestion into `/workspace/[id]/sources` with provenance tracking and embedding indexing.
+3. Keep `HLG-01`–`HLG-04` active as standing governance throughout V1.
 
 ## Never
 - Never read, print, log, or modify `apps/api/.env`, and never commit secrets.

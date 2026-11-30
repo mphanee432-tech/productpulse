@@ -2,8 +2,8 @@
 
 import dynamic from "next/dynamic";
 
-const DashboardShell = dynamic(
-  () => import("@/components/dashboard-shell").then((mod) => mod.DashboardShell),
+const RootWorkspaceRedirect = dynamic(
+  () => import("@/components/root-workspace-redirect").then((mod) => mod.RootWorkspaceRedirect),
   {
     ssr: false,
     loading: () => (
@@ -15,5 +15,5 @@ const DashboardShell = dynamic(
 );
 
 export function ClientDashboardLoader() {
-  return <DashboardShell />;
+  return <RootWorkspaceRedirect />;
 }
