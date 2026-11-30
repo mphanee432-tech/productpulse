@@ -41,6 +41,12 @@ from app.db.feedback import (
     FeedbackThemesResponse as FeedbackThemesResponse,
 )
 from app.db.ingestion import DataSourceRecord, IngestionJobRecord
+from app.db.opportunities import (
+    OpportunityDecisionChoice,
+    OpportunityDetailRecord,
+    OpportunityRecord,
+    OpportunityStatus,
+)
 from app.db.run_events import InvestigationRunDetail, InvestigationRunSummary
 from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (
@@ -135,6 +141,45 @@ class InvestigationHistoryListResponse(BaseModel):
 
 class InvestigationRunDetailResponse(InvestigationRunDetail):
     pass
+
+
+class DiscoverOpportunitiesRequest(BaseModel):
+    focus_query: str | None = Field(default=None, max_length=300)
+    investigation_id: str | None = Field(default=None, max_length=64)
+
+
+class OpportunityListResponse(BaseModel):
+    workspace_id: str
+    items: list[OpportunityRecord] = Field(default_factory=list)
+    total_count: int
+    approved_count: int
+    scored_count: int
+    needs_estimate_count: int
+    applied_status: OpportunityStatus | None = None
+
+
+class DiscoverOpportunitiesResponse(BaseModel):
+    workspace_id: str
+    opportunities: list[OpportunityRecord] = Field(default_factory=list)
+
+
+class OpportunityDetailResponse(OpportunityDetailRecord):
+    pass
+
+
+class ScoreOpportunityRequest(BaseModel):
+    reach: float | None = None
+    reach_unit: str = Field(default="accounts", min_length=1, max_length=60)
+    reach_period: str = Field(default="quarter", min_length=1, max_length=40)
+    impact: float | None = None
+    confidence: float | None = None
+    effort: float | None = None
+    assumptions: str = Field(default="", max_length=1000)
+
+
+class RecordDecisionRequest(BaseModel):
+    decision: OpportunityDecisionChoice
+    rationale: str = Field(default="", max_length=1000)
 
 
 class DemoSeedSummary(BaseModel):

@@ -156,6 +156,8 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
       icon: MessageSquareText,
     },
     { label: "Product Analytics", href: `/workspace/${workspaceId}/analytics`, icon: TrendingUp },
+    { label: "Opportunity Hub", href: `/workspace/${workspaceId}/opportunities`, icon: Lightbulb },
+    { label: "Roadmap", href: `/workspace/${workspaceId}/roadmap`, icon: Layers },
     { label: "Data Sources", href: `/workspace/${workspaceId}/sources`, icon: Database },
     { label: "Settings", href: `/workspace/${workspaceId}/settings`, icon: Settings },
   ];
@@ -291,12 +293,11 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
 
             <div className="pt-4">
               <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                V2 / V3 Roadmap
+                Upcoming V2 / V3
               </p>
               {[
-                { label: "Opportunity Hub", icon: Lightbulb, tag: "V2" },
-                { label: "Product Artifacts", icon: FileText, tag: "V2" },
-                { label: "Competitors", icon: Layers, tag: "V3" },
+                { label: "Market Intelligence", icon: Layers, tag: "V2" },
+                { label: "Product Artifacts", icon: FileText, tag: "V3" },
               ].map(({ label, icon: Icon, tag }) => (
                 <div
                   key={label}

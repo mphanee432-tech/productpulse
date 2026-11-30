@@ -778,3 +778,173 @@ export async function fetchInvestigationDetail(
   );
   return parseJsonOrThrow<InvestigationRunDetailResponse>(response);
 }
+
+export type OpportunityStatus = "proposed" | "approved" | "rejected" | "deferred";
+export type OpportunityDecisionChoice = "approved" | "rejected" | "deferred";
+export type EstimationStatus = "scored" | "needs_estimate";
+
+export interface OpportunityRiceScoreRecord {
+  id: string;
+  workspace_id: string;
+  opportunity_id: string;
+  reach: number | null;
+  reach_unit: string;
+  reach_period: string;
+  impact: number | null;
+  confidence: number | null;
+  effort: number | null;
+  rice_score: number | null;
+  estimation_status: EstimationStatus;
+  assumptions: string;
+  scored_by: string | null;
+  source: "agent_suggested" | "pm_manual";
+  created_at: string;
+}
+
+export interface OpportunityDecisionRecord {
+  id: string;
+  workspace_id: string;
+  opportunity_id: string;
+  decision: OpportunityDecisionChoice;
+  rationale: string;
+  actor_user_id: string;
+  decided_at: string;
+}
+
+export interface OpportunityRecord {
+  id: string;
+  workspace_id: string;
+  investigation_id: string | null;
+  title: string;
+  problem_statement: string;
+  affected_segments: string[];
+  supporting_evidence: string[];
+  contradictory_evidence: string[];
+  observed_facts: string[];
+  assumptions_and_hypotheses: string[];
+  confidence_rationale: string;
+  limitations: string[];
+  provenance: string;
+  status: OpportunityStatus;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+  latest_score: OpportunityRiceScoreRecord | null;
+  latest_decision: OpportunityDecisionRecord | null;
+}
+
+export interface OpportunityDetailResponse extends OpportunityRecord {
+  score_history: OpportunityRiceScoreRecord[];
+  decision_history: OpportunityDecisionRecord[];
+}
+
+export interface OpportunityListResponse {
+  workspace_id: string;
+  items: OpportunityRecord[];
+  total_count: number;
+  approved_count: number;
+  scored_count: number;
+  needs_estimate_count: number;
+  applied_status: OpportunityStatus | null;
+}
+
+export interface DiscoverOpportunitiesResponse {
+  workspace_id: string;
+  opportunities: OpportunityRecord[];
+}
+
+export interface ScoreOpportunityPayload {
+  reach: number | null;
+  reach_unit: string;
+  reach_period: string;
+  impact: number | null;
+  confidence: number | null;
+  effort: number | null;
+  assumptions: string;
+}
+
+export async function fetchWorkspaceOpportunities(
+  workspaceId: string,
+  status: OpportunityStatus | "",
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<OpportunityListResponse> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities${qs}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<OpportunityListResponse>(response);
+}
+
+export async function fetchOpportunityDetail(
+  workspaceId: string,
+  opportunityId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<OpportunityDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<OpportunityDetailResponse>(response);
+}
+
+export async function discoverWorkspaceOpportunitiesApi(
+  workspaceId: string,
+  accessToken: string,
+  focusQuery?: string,
+): Promise<DiscoverOpportunitiesResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/discover`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ focus_query: focusQuery?.trim() || null }),
+    },
+  );
+  return parseJsonOrThrow<DiscoverOpportunitiesResponse>(response);
+}
+
+export async function scoreOpportunityApi(
+  workspaceId: string,
+  opportunityId: string,
+  payload: ScoreOpportunityPayload,
+  accessToken: string,
+): Promise<OpportunityDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}/scores`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<OpportunityDetailResponse>(response);
+}
+
+export async function decideOpportunityApi(
+  workspaceId: string,
+  opportunityId: string,
+  decision: OpportunityDecisionChoice,
+  rationale: string,
+  accessToken: string,
+): Promise<OpportunityDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}/decisions`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ decision, rationale }),
+    },
+  );
+  return parseJsonOrThrow<OpportunityDetailResponse>(response);
+}

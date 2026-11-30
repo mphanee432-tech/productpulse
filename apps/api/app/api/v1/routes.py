@@ -11,11 +11,14 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 
+from app.agents.opportunity_discovery import discover_workspace_opportunities
 from app.api.v1.schemas import (
     CreateWorkspaceRequest,
     DataSourceListResponse,
     DemoSeedResponse,
     DemoSeedSummary,
+    DiscoverOpportunitiesRequest,
+    DiscoverOpportunitiesResponse,
     FeedbackListResponse,
     FeedbackThemesResponse,
     GitHubSyncRequest,
@@ -26,6 +29,10 @@ from app.api.v1.schemas import (
     InvestigationRunDetailResponse,
     InvestigationSynthesisOutput,
     MonthlyChurnPoint,
+    OpportunityDetailResponse,
+    OpportunityListResponse,
+    RecordDecisionRequest,
+    ScoreOpportunityRequest,
     V0InvestigationRequest,
     V0InvestigationResponse,
     WorkspaceAnalyticsResponse,
@@ -39,6 +46,7 @@ from app.core.auth import (
     CSV_UPLOAD_ALLOWED_ROLES,
     INTEGRATION_CONFIG_ALLOWED_ROLES,
     INVESTIGATION_ALLOWED_ROLES,
+    OPPORTUNITY_MUTATION_ALLOWED_ROLES,
     AuthenticatedUser,
     WorkspaceAuthContext,
     apply_auth_migration,
@@ -55,6 +63,12 @@ from app.db.ingestion import (
     IngestionStore,
     PostgresIngestionStore,
     apply_data_ingestion_migration,
+)
+from app.db.opportunities import (
+    OpportunityStatus,
+    OpportunityStore,
+    PostgresOpportunityStore,
+    apply_v2_opportunities_migration,
 )
 from app.db.rls_poc import apply_rls_poc_migration, tenant_scoped_cursor
 from app.db.run_events import (
@@ -107,6 +121,7 @@ from app.services.ingestion_service import (
     ingest_csv_feedback,
     ingest_github_issues,
 )
+from app.services.rice import RiceInput, RiceValidationError, calculate_rice
 from app.tools.contracts import ExecutionTraceSummary, LlmCallsTrace, ToolCallTrace
 from app.tools.governed_analytics import (
     DEFAULT_SYNTHETIC_LIMITATIONS,
@@ -150,6 +165,10 @@ require_csv_upload_role = build_workspace_auth_dependency(
 require_integration_config_role = build_workspace_auth_dependency(
     db_url_dependency=get_database_url,
     allowed_roles=INTEGRATION_CONFIG_ALLOWED_ROLES,
+)
+require_opportunity_mutation_role = build_workspace_auth_dependency(
+    db_url_dependency=get_database_url,
+    allowed_roles=OPPORTUNITY_MUTATION_ALLOWED_ROLES,
 )
 
 
@@ -222,6 +241,13 @@ def get_analytics_store(
 ) -> AnalyticsStore:
     """Provide the RLS-scoped read-only PostgreSQL analytics store (overridable in unit tests)."""
     return PostgresAnalyticsStore(db_url)
+
+
+def get_opportunity_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> OpportunityStore:
+    """Provide the RLS-scoped PostgreSQL opportunity & RICE store (overridable in unit tests)."""
+    return PostgresOpportunityStore(db_url)
 
 
 def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
@@ -500,6 +526,191 @@ def get_workspace_analytics(
     )
 
 
+@router.get("/workspaces/{workspace_id}/opportunities", response_model=OpportunityListResponse)
+def list_workspace_opportunities(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+    opp_status: Annotated[OpportunityStatus | None, Query(alias="status")] = None,
+) -> OpportunityListResponse:
+    """List workspace opportunities ordered by latest deterministic RICE score DESC NULLS LAST."""
+    all_items = opportunity_store.list_opportunities(workspace_id=auth_ctx.workspace_id)
+    filtered = (
+        [o for o in all_items if o.status == opp_status] if opp_status is not None else all_items
+    )
+    approved_count = sum(1 for o in all_items if o.status == "approved")
+    scored_count = sum(
+        1 for o in all_items if o.latest_score and o.latest_score.estimation_status == "scored"
+    )
+    needs_estimate_count = len(all_items) - scored_count
+    return OpportunityListResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        items=filtered,
+        total_count=len(filtered),
+        approved_count=approved_count,
+        scored_count=scored_count,
+        needs_estimate_count=needs_estimate_count,
+        applied_status=opp_status,
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/opportunities/discover",
+    response_model=DiscoverOpportunitiesResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def discover_opportunities_route(
+    body: DiscoverOpportunitiesRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_opportunity_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+    analytics_store: Annotated[AnalyticsStore, Depends(get_analytics_store)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+) -> DiscoverOpportunitiesResponse:
+    """Run M07 Opportunity Discovery Agent on scoped workspace evidence and persist drafts."""
+    inv_uuid: uuid.UUID | None = None
+    if body.investigation_id:
+        try:
+            inv_uuid = uuid.UUID(body.investigation_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="investigation_id must be a valid UUID.",
+            ) from exc
+
+    try:
+        payloads = discover_workspace_opportunities(
+            workspace_id=auth_ctx.workspace_id,
+            analytics_store=analytics_store,
+            feedback_store=feedback_store,
+            run_event_store=event_store,
+            model_adapter=model_adapter,
+            focus_query=body.focus_query,
+            investigation_id=inv_uuid,
+        )
+    except (AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during opportunity discovery.",
+        ) from exc
+
+    created = [
+        opportunity_store.create_opportunity_with_initial_score(
+            workspace_id=auth_ctx.workspace_id,
+            created_by=auth_ctx.user.user_id,
+            payload=p,
+        )
+        for p in payloads
+    ]
+    return DiscoverOpportunitiesResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        opportunities=created,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}",
+    response_model=OpportunityDetailResponse,
+)
+def get_workspace_opportunity_detail(
+    opportunity_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+) -> OpportunityDetailResponse:
+    """Return full opportunity detail including RICE score revisions and PM decision audit log."""
+    detail = opportunity_store.get_opportunity_detail(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    return OpportunityDetailResponse.model_validate(detail.model_dump())
+
+
+@router.post(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}/scores",
+    response_model=OpportunityDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def score_workspace_opportunity(
+    opportunity_id: uuid.UUID,
+    body: ScoreOpportunityRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_opportunity_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+) -> OpportunityDetailResponse:
+    """Validate and persist a deterministic PM RICE score revision ($0 LLM cost)."""
+    try:
+        rice_res = calculate_rice(
+            RiceInput(
+                reach=body.reach,
+                reach_unit=body.reach_unit,
+                reach_period=body.reach_period,
+                impact=body.impact,
+                confidence=body.confidence,
+                effort=body.effort,
+                assumptions=body.assumptions,
+            )
+        )
+    except RiceValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "INVALID_RICE_INPUT", "field": exc.field, "message": str(exc)},
+        ) from exc
+
+    updated = opportunity_store.add_rice_score(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        scored_by=auth_ctx.user.user_id,
+        source="pm_manual",
+        rice_result=rice_res,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    return OpportunityDetailResponse.model_validate(updated.model_dump())
+
+
+@router.post(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}/decisions",
+    response_model=OpportunityDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def decide_workspace_opportunity(
+    opportunity_id: uuid.UUID,
+    body: RecordDecisionRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_opportunity_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+) -> OpportunityDetailResponse:
+    """Record a PM approve/reject/defer decision with actor_user_id and rationale."""
+    updated = opportunity_store.record_decision(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        actor_user_id=auth_ctx.user.user_id,
+        decision=body.decision,
+        rationale=body.rationale,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    return OpportunityDetailResponse.model_validate(updated.model_dump())
+
+
 @router.post("/demo/seed", response_model=DemoSeedResponse)
 def seed_demo_workspace(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -517,6 +728,7 @@ def seed_demo_workspace(
     apply_investigation_events_migration(db_url)
     apply_workspace_listing_rls_migration(db_url)
     apply_data_ingestion_migration(db_url)
+    apply_v2_opportunities_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
