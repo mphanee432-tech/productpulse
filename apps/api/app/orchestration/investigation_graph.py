@@ -54,10 +54,11 @@ MANDATORY_LIMITATIONS: tuple[str, ...] = (
 )
 
 _PROHIBITED_CAUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bproven\s+cause\s+of\s+churn\b", re.IGNORECASE),
+    re.compile(r"\bproven\s+(?:sole\s+)?cause\s+of\s+churn\b", re.IGNORECASE),
     re.compile(r"\bsole\s+cause\s+of\s+churn\b", re.IGNORECASE),
+    re.compile(r"\bdirectly\s+caused\s+churn\b", re.IGNORECASE),
     re.compile(r"\bdefinitively\s+caused\s+churn\b", re.IGNORECASE),
-    re.compile(r"\bproves\s+(?:that\s+)?.*\bcaused\s+churn\b", re.IGNORECASE),
+    re.compile(r"\bproves\s+(?:that\s+)?[^.\n]{0,120}\bcaused\s+churn\b", re.IGNORECASE),
     re.compile(r"\bactual\s+live\s+customer\s+revenue\b", re.IGNORECASE),
 )
 
@@ -74,12 +75,16 @@ _SUPERVISOR_SYSTEM_PROMPT = (
 _SYNTHESIS_SYSTEM_PROMPT = (
     "You are the Product Intelligence Synthesizer for ProductPulse AI. "
     "Synthesize a grounded report using ONLY the provided synthetic TaskFlow evidence bundle.\n"
-    "Strict guardrails:\n"
+    "Strict guardrails (apply to BOTH simple and complex queries):\n"
     "1. Cite ONLY exact `evidence_id` values present in the evidence bundle.\n"
-    "2. Clearly distinguish correlation from causation — NEVER claim performance or support "
-    "issues are a proven cause or sole cause of churn.\n"
-    "3. Explicitly note that the data comes from the synthetic TaskFlow dataset.\n"
-    "4. Return a valid InvestigationSynthesis JSON object."
+    "2. Use strictly observational and correlational language: 'coincided with', "
+    "'occurred alongside', 'associated with', 'reported in tickets'.\n"
+    "3. NEVER use causal verbs ('caused', 'drove', 'led to', 'resulted in', 'due to') to "
+    "attribute churn or metrics, and NEVER write (even in a disclaimer) banned phrases "
+    "such as 'proven cause of churn', 'sole cause of churn', or 'actual live customer revenue'. "
+    "Instead state: 'Observational data only; correlation does not imply causation.'\n"
+    "4. Explicitly note that the data comes from the synthetic TaskFlow dataset.\n"
+    "5. Return a valid InvestigationSynthesis JSON object."
 )
 
 
@@ -588,19 +593,26 @@ def build_investigation_graph(
         synthesis_raw["cited_evidence_ids"] = verified_cited
 
         exec_summary = str(synthesis_raw.get("executive_summary") or "")
-        text_chunks: list[str] = [exec_summary]
+        field_texts: list[tuple[str, str]] = [("synthesis.executive_summary", exec_summary)]
         for field_name in ("key_findings", "hypotheses", "recommended_actions"):
             vals = synthesis_raw.get(field_name) or []
-            text_chunks.extend(str(v) for v in vals)
-        combined_text = "\n".join(text_chunks)
+            if vals:
+                field_texts.append((f"synthesis.{field_name}", "\n".join(str(v) for v in vals)))
 
         causal_matches: list[str] = []
-        for pattern in _PROHIBITED_CAUSAL_PATTERNS:
-            if pattern.search(combined_text):
-                causal_matches.append(pattern.pattern)
-                warnings.append(
-                    f"Prohibited causal or non-synthetic claim detected matching /{pattern.pattern}/."
-                )
+        causal_fields: list[str] = []
+        for field_path, text in field_texts:
+            for pattern in _PROHIBITED_CAUSAL_PATTERNS:
+                for match in pattern.finditer(text):
+                    matched_phrase = match.group(0).strip()
+                    if matched_phrase and matched_phrase not in causal_matches:
+                        causal_matches.append(matched_phrase)
+                    if field_path not in causal_fields:
+                        causal_fields.append(field_path)
+                    warnings.append(
+                        f"Prohibited causal or non-synthetic phrase '{matched_phrase}' "
+                        f"detected in {field_path}."
+                    )
 
         empty_summary = not exec_summary.strip()
         if empty_summary:
@@ -642,10 +654,17 @@ def build_investigation_graph(
             signature = f"INVALID_EVIDENCE_CITATION:{','.join(sorted_bad)}"
         elif causal_matches:
             failed_check = "PROHIBITED_CAUSAL_CLAIM"
-            expected = "Frame relationships as observational correlations/hypotheses; never claim proven or sole causation."
-            saw = f"Text matched prohibited causal/non-synthetic pattern: {causal_matches[0]}"
-            where = "synthesis.executive_summary"
-            fence = "Rewrite synthesis text to distinguish correlation from causation without changing evidence."
+            expected = (
+                "Replace offending phrase(s) with strictly observational/correlational wording "
+                "such as 'coincided with', 'occurred alongside', 'associated with', or "
+                "'correlation does not imply causation'. Do not repeat or negate the offending phrase."
+            )
+            saw = f"Matched offending phrase(s): {causal_matches}"
+            where = ", ".join(causal_fields) if causal_fields else "synthesis.executive_summary"
+            fence = (
+                "Remove every quoted offending phrase above and rewrite using observational "
+                "wording without changing evidence IDs."
+            )
             signature = "PROHIBITED_CAUSAL_CLAIM"
         elif empty_summary:
             failed_check = "EMPTY_SYNTHESIS"

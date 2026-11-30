@@ -167,3 +167,148 @@ class TestCheckpointPocOffline:
             "step_2_resumed_at_count_1",
         ]
         assert tuple(state_after.next) == ()
+
+
+class TestTenantScopedCursorReconnect:
+    def test_retries_transient_operational_error_on_connect_and_set_local_role(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import psycopg
+
+        from app.db import rls_poc
+
+        attempts = {"connect": 0, "closed": 0, "committed": 0}
+        executed: list[tuple[str, tuple[object, ...] | None]] = []
+        captured_kwargs: dict[str, object] = {}
+
+        class _FakeCursor:
+            def __init__(self, fail_set_role: bool) -> None:
+                self._fail_set_role = fail_set_role
+
+            def execute(self, sql: str, params: tuple[object, ...] | None = None) -> None:
+                if self._fail_set_role and "SET LOCAL ROLE" in sql:
+                    raise psycopg.OperationalError("server closed the connection unexpectedly")
+                executed.append((sql, params))
+
+            def close(self) -> None:
+                return None
+
+        class _FakeConn:
+            def __init__(self, fail_set_role: bool) -> None:
+                self._fail_set_role = fail_set_role
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor(self._fail_set_role)
+
+            def commit(self) -> None:
+                attempts["committed"] += 1
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                attempts["closed"] += 1
+
+        def _fake_connect(_url: str, **kwargs: object) -> _FakeConn:
+            attempts["connect"] += 1
+            captured_kwargs.update(kwargs)
+            if attempts["connect"] == 1:
+                raise psycopg.OperationalError("connection reset by peer")
+            if attempts["connect"] == 2:
+                return _FakeConn(fail_set_role=True)
+            return _FakeConn(fail_set_role=False)
+
+        monkeypatch.setattr(psycopg, "connect", _fake_connect)
+        monkeypatch.setattr(rls_poc.time, "sleep", lambda _s: None)
+
+        ws = uuid.uuid4()
+        with rls_poc.tenant_scoped_cursor(
+            "postgresql://user:SUPER_SECRET_PW@localhost:5432/postgres",
+            workspace_id=ws,
+        ) as cur:
+            cur.execute("SELECT 1")
+
+        assert attempts["connect"] == 3
+        assert attempts["closed"] == 2  # broken attempt #2 conn closed + final conn closed
+        assert attempts["committed"] == 1
+        assert captured_kwargs.get("connect_timeout") == 10
+        assert any("SET LOCAL ROLE productpulse_rls_poc" in sql for sql, _ in executed)
+        assert any("SET LOCAL search_path = public, extensions" in sql for sql, _ in executed)
+        assert any(
+            "set_config('app.current_workspace_id'" in sql and params == (str(ws),)
+            for sql, params in executed
+        )
+
+    def test_persistent_operational_error_exhausts_retries_at_3_attempts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import psycopg
+
+        from app.db import rls_poc
+
+        attempts = {"connect": 0}
+
+        def _always_fail(_url: str, **_kwargs: object) -> object:
+            attempts["connect"] += 1
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+        monkeypatch.setattr(psycopg, "connect", _always_fail)
+        monkeypatch.setattr(rls_poc.time, "sleep", lambda _s: None)
+
+        with pytest.raises(psycopg.OperationalError):
+            with rls_poc.tenant_scoped_cursor(
+                "postgresql://user:pass@localhost:5432/postgres",
+                workspace_id=uuid.uuid4(),
+            ):
+                pass
+
+        assert attempts["connect"] == 3
+
+    def test_caller_exception_after_yield_is_never_retried(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import psycopg
+
+        from app.db import rls_poc
+
+        attempts = {"connect": 0, "rolled_back": 0}
+
+        class _OkCursor:
+            def execute(self, _sql: str, _params: tuple[object, ...] | None = None) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        class _OkConn:
+            def cursor(self) -> _OkCursor:
+                return _OkCursor()
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                attempts["rolled_back"] += 1
+
+            def close(self) -> None:
+                return None
+
+        def _fake_connect(_url: str, **_kwargs: object) -> _OkConn:
+            attempts["connect"] += 1
+            return _OkConn()
+
+        monkeypatch.setattr(psycopg, "connect", _fake_connect)
+        monkeypatch.setattr(rls_poc.time, "sleep", lambda _s: None)
+
+        with pytest.raises(psycopg.OperationalError, match="mid-query caller failure"):
+            with rls_poc.tenant_scoped_cursor(
+                "postgresql://user:pass@localhost:5432/postgres",
+                workspace_id=uuid.uuid4(),
+            ):
+                raise psycopg.OperationalError("mid-query caller failure")
+
+        assert attempts["connect"] == 1
+        assert attempts["rolled_back"] == 1

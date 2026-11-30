@@ -494,3 +494,112 @@ class TestPhase2LoopOptimisationFaultInjection:
         assert trace["synthesis_retries"] == 1
         assert "SECRET_PW" not in str(trace)
         assert "SECRET_CP" not in str(trace)
+
+    def test_causal_rejection_quotes_exact_offending_phrase_and_guides_repair(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_tools(monkeypatch, specialist_counter={"analytics": 0, "feedback": 0})
+        bad_causal = InvestigationSynthesis(
+            executive_summary="Timeouts directly caused churn among enterprise accounts.",
+            key_findings=["Enterprise churn reached 6.17% in 2026-11."],
+            hypotheses=[],
+            recommended_actions=["Investigate query latency."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad_causal, _valid_synthesis()],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["synthesis_retries"] == 1
+        assert len(adapter.synthesis_prompts) == 2
+        repair_prompt = adapter.synthesis_prompts[1]
+        assert "directly caused churn" in repair_prompt.lower()
+        assert "coincided with" in repair_prompt.lower()
+
+    @pytest.mark.parametrize(
+        "offending_text",
+        [
+            "Timeouts are a proven cause of churn in TaskFlow.",
+            "Export latency directly caused churn in November.",
+            "This evidence proves that timeouts caused churn.",
+        ],
+    )
+    def test_genuine_unsupported_causal_claims_remain_strictly_blocked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        offending_text: str,
+    ) -> None:
+        _patch_tools(monkeypatch, specialist_counter={"analytics": 0, "feedback": 0})
+        bad = InvestigationSynthesis(
+            executive_summary=offending_text,
+            key_findings=["Enterprise churn rose."],
+            hypotheses=[],
+            recommended_actions=["Audit exports."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[bad, bad],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Why has enterprise customer churn increased?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["validation_passed"] is False
+        assert result["loop_exit_reason"] == "same_failure_twice"
+
+    def test_benign_observational_wording_passes_without_false_positive_retry(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_tools(monkeypatch, specialist_counter={"analytics": 0, "feedback": 0})
+        benign = InvestigationSynthesis(
+            executive_summary=(
+                "Synthetic TaskFlow enterprise churn rose from 3.80% to 6.17% in 2026-11. "
+                "The new monitoring view proves helpful for triage; export latency coincided with "
+                "higher enterprise churn, though observational data does not establish causation."
+            ),
+            key_findings=["Enterprise churn coincided with 36 performance tickets."],
+            hypotheses=["Export latency occurred alongside elevated enterprise churn."],
+            recommended_actions=["Profile slow analytics queries."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="churn", route="both"),
+            syntheses=[benign],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=uuid.uuid4(),
+            query="Compare November 2026 churn across segments.",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["synthesis_retries"] == 0
+        assert result["validation_passed"] is True

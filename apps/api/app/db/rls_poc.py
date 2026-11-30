@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,7 +13,12 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
+logger = logging.getLogger(__name__)
+
 RLS_POC_ROLE = "productpulse_rls_poc"
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 10
+MAX_CONNECT_RETRIES = 2
+CONNECT_RETRY_BACKOFF_SECONDS = 0.25
 REPO_ROOT = Path(__file__).resolve().parents[4]
 RLS_POC_MIGRATION_PATH = REPO_ROOT / "supabase" / "migrations" / "0001_v0_rls_poc.sql"
 
@@ -37,6 +44,15 @@ def apply_rls_poc_migration(database_url: str) -> None:
             cur.execute(migration_sql)
 
 
+def _safe_close(resource: Any | None) -> None:
+    if resource is None:
+        return
+    try:
+        resource.close()
+    except Exception:
+        pass
+
+
 @contextmanager
 def tenant_scoped_cursor(
     database_url: str,
@@ -48,23 +64,63 @@ def tenant_scoped_cursor(
     Uses `SET LOCAL ROLE` and parameterized `set_config('app.current_workspace_id', %s, true)`
     so tenant context is strictly transaction-scoped and zero SQL string interpolation occurs.
     When `workspace_id` is None, sets an empty string so RLS fails closed.
+
+    Retries transient `psycopg.OperationalError` up to `MAX_CONNECT_RETRIES` times strictly
+    during connection acquisition and initial `SET LOCAL` setup (never after yielding to caller).
     """
     ws_value = str(workspace_id) if workspace_id is not None else ""
-    with psycopg.connect(
-        database_url,
-        autocommit=False,
-        prepare_threshold=0,
-        row_factory=dict_row,
-    ) as conn:
-        with conn.cursor() as cur:
+    conn: psycopg.Connection[dict[str, Any]] | None = None
+    cur: psycopg.Cursor[dict[str, Any]] | None = None
+
+    for attempt in range(MAX_CONNECT_RETRIES + 1):
+        conn = None
+        cur = None
+        try:
+            conn = psycopg.connect(
+                database_url,
+                autocommit=False,
+                prepare_threshold=0,
+                row_factory=dict_row,
+                connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
+            )
+            cur = conn.cursor()
             cur.execute(f"SET LOCAL ROLE {RLS_POC_ROLE}")
             cur.execute("SET LOCAL search_path = public, extensions")
             cur.execute(
                 "SELECT set_config('app.current_workspace_id', %s, true)",
                 (ws_value,),
             )
-            yield cur
+            break
+        except psycopg.OperationalError:
+            _safe_close(cur)
+            _safe_close(conn)
+            if attempt >= MAX_CONNECT_RETRIES:
+                raise
+            logger.warning(
+                "Transient PostgreSQL OperationalError during RLS session setup "
+                "(attempt %d/%d); retrying.",
+                attempt + 1,
+                MAX_CONNECT_RETRIES + 1,
+            )
+            time.sleep(CONNECT_RETRY_BACKOFF_SECONDS * (attempt + 1))
+
+    assert conn is not None and cur is not None
+    try:
+        yield cur
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        _safe_close(cur)
+        _safe_close(conn)
 
 
 def insert_tenant_record(
