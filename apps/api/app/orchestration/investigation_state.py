@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
-RouteChoice = Literal["analytics_only", "feedback_only", "both"]
+RouteChoice = Literal["analytics_only", "feedback_only", "both", "market_only", "all"]
 ExecutionMode = Literal["single_agent", "multi_agent"]
 InvestigationOutcome = Literal["COMPLETED", "PARTIAL", "FAILED"]
 LoopExitReason = Literal[
@@ -108,6 +108,13 @@ class SupervisorPlan(BaseModel):
         default="",
         description="Focused retrieval query for the customer feedback Hybrid RAG specialist.",
     )
+    include_market: bool = Field(
+        default=False,
+        description=(
+            "Set to true ONLY when the user's question involves competitors, market positioning, "
+            "pricing comparisons, or competitive feature gaps."
+        ),
+    )
 
 
 class InvestigationSynthesis(BaseModel):
@@ -182,12 +189,15 @@ class InvestigationState(TypedDict, total=False):
     route: RouteChoice
     analytics_focus: str
     feedback_query: str
+    include_market: bool
 
     # Disjoint parallel specialist outputs
     analytics_evidence: list[dict[str, Any]]
     analytics_summary: str
     feedback_evidence: list[dict[str, Any]]
     feedback_summary: str
+    market_evidence: list[dict[str, Any]]
+    market_summary: str
 
     # Frozen specialist node cache & per-run reuse tracking
     frozen_nodes: Annotated[dict[str, dict[str, Any]], merge_frozen_nodes_reducer]

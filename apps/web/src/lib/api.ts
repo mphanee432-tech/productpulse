@@ -948,3 +948,170 @@ export async function decideOpportunityApi(
   );
   return parseJsonOrThrow<OpportunityDetailResponse>(response);
 }
+
+// ---------------------------------------------------------------------------
+// V2-S2: Module M05 — Competitive Intelligence & Market Research Types & API
+// ---------------------------------------------------------------------------
+export type FeatureComparisonStatus = "confirmed" | "unavailable" | "uncertain" | "unsupported";
+
+export interface FeatureComparisonCell {
+  feature_name: string;
+  status: FeatureComparisonStatus;
+  notes: string;
+  source_url: string;
+  fetched_at: string;
+}
+
+export interface CompetitiveGapItem {
+  gap_title: string;
+  description: string;
+  evidence_ref: string;
+  confidence_note: string;
+}
+
+export interface CompetitorSourceRef {
+  source_url: string;
+  fetched_at: string;
+  provider: string;
+}
+
+export interface CompetitorProfileRecord {
+  id: string;
+  workspace_id: string;
+  name: string;
+  website_url: string;
+  pricing_url: string | null;
+  docs_url: string | null;
+  notes: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+  last_fetched_at: string | null;
+  snapshot_count: number;
+  has_analysis: boolean;
+}
+
+export interface CompetitorSnapshotRecord {
+  id: string;
+  workspace_id: string;
+  competitor_id: string;
+  source_url: string;
+  provider: string;
+  title: string;
+  extracted_text: string;
+  http_status: number | null;
+  fetched_at: string;
+}
+
+export interface CompetitorAnalysisRecord {
+  id: string;
+  workspace_id: string;
+  competitor_id: string;
+  pricing_summary: string;
+  feature_matrix: FeatureComparisonCell[];
+  competitive_gaps: CompetitiveGapItem[];
+  source_refs: CompetitorSourceRef[];
+  limitations: string[];
+  analyzed_at: string;
+}
+
+export interface CompetitorListResponse {
+  workspace_id: string;
+  items: CompetitorProfileRecord[];
+  total_count: number;
+}
+
+export interface CompetitorDetailResponse {
+  profile: CompetitorProfileRecord;
+  snapshots: CompetitorSnapshotRecord[];
+  latest_analysis: CompetitorAnalysisRecord | null;
+}
+
+export interface CreateCompetitorPayload {
+  name: string;
+  website_url: string;
+  pricing_url?: string | null;
+  docs_url?: string | null;
+  notes?: string;
+}
+
+export async function fetchWorkspaceCompetitors(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<CompetitorListResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/competitors`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<CompetitorListResponse>(response);
+}
+
+export async function createWorkspaceCompetitorApi(
+  workspaceId: string,
+  payload: CreateCompetitorPayload,
+  accessToken: string,
+): Promise<CompetitorProfileRecord> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/competitors`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<CompetitorProfileRecord>(response);
+}
+
+export async function fetchCompetitorDetail(
+  workspaceId: string,
+  competitorId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<CompetitorDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/competitors/${competitorId}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<CompetitorDetailResponse>(response);
+}
+
+export async function runCompetitorResearchApi(
+  workspaceId: string,
+  competitorId: string,
+  accessToken: string,
+): Promise<CompetitorDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/competitors/${competitorId}/research`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken),
+    },
+  );
+  return parseJsonOrThrow<CompetitorDetailResponse>(response);
+}
+
+export async function deleteCompetitorApi(
+  workspaceId: string,
+  competitorId: string,
+  accessToken: string,
+): Promise<void> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/competitors/${competitorId}`,
+    {
+      method: "DELETE",
+      headers: buildAuthHeaders(accessToken),
+    },
+  );
+  if (!response.ok) {
+    await parseJsonOrThrow<unknown>(response);
+  }
+}

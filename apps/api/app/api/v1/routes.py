@@ -11,8 +11,12 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 
+from app.agents.market_intelligence import analyze_competitor_snapshots
 from app.agents.opportunity_discovery import discover_workspace_opportunities
 from app.api.v1.schemas import (
+    CompetitorDetailResponse,
+    CompetitorListResponse,
+    CreateCompetitorRequest,
     CreateWorkspaceRequest,
     DataSourceListResponse,
     DemoSeedResponse,
@@ -43,10 +47,12 @@ from app.api.v1.schemas import (
     WorkspaceSummary,
 )
 from app.core.auth import (
+    COMPETITOR_MUTATION_ALLOWED_ROLES,
     CSV_UPLOAD_ALLOWED_ROLES,
     INTEGRATION_CONFIG_ALLOWED_ROLES,
     INVESTIGATION_ALLOWED_ROLES,
     OPPORTUNITY_MUTATION_ALLOWED_ROLES,
+    WORKSPACE_ACCESS_DENIED_CODE,
     AuthenticatedUser,
     WorkspaceAuthContext,
     apply_auth_migration,
@@ -57,6 +63,12 @@ from app.core.auth import (
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
 from app.db.analytics import AnalyticsStore, PostgresAnalyticsStore
+from app.db.competitors import (
+    CompetitorProfileRecord,
+    CompetitorStore,
+    PostgresCompetitorStore,
+    apply_v2_competitors_migration,
+)
 from app.db.feedback import FeedbackStore, PostgresFeedbackStore
 from app.db.ingestion import (
     IngestionJobRecord,
@@ -92,6 +104,14 @@ from app.integrations.embeddings.gemini_embedding import (
 )
 from app.integrations.llm.fallback_adapter import FallbackModelAdapter
 from app.integrations.llm.fallback_config import load_fallback_settings
+from app.integrations.market_research import (
+    InvalidResearchUrlError,
+    MarketResearchProvider,
+    MarketResearchProviderError,
+    MarketResearchSnapshot,
+    select_market_research_provider,
+    validate_public_https_url,
+)
 from app.observability.langfuse_tracer import LangfuseTracer
 from app.orchestration.checkpoint_poc import open_postgres_checkpointer
 from app.orchestration.investigation_graph import (
@@ -172,6 +192,21 @@ require_opportunity_mutation_role = build_workspace_auth_dependency(
 )
 
 
+def require_competitor_mutation_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin/pm RBAC for M05 competitor profile and research mutations."""
+    if auth_ctx.role not in COMPETITOR_MUTATION_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": WORKSPACE_ACCESS_DENIED_CODE,
+                "message": "Only workspace admin or pm roles can manage competitor profiles and research.",
+            },
+        )
+    return auth_ctx
+
+
 def get_checkpoint_database_url() -> str:
     """Load validated PostgreSQL checkpointer URL from environment settings."""
     try:
@@ -248,6 +283,18 @@ def get_opportunity_store(
 ) -> OpportunityStore:
     """Provide the RLS-scoped PostgreSQL opportunity & RICE store (overridable in unit tests)."""
     return PostgresOpportunityStore(db_url)
+
+
+def get_competitor_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> CompetitorStore:
+    """Provide the RLS-scoped PostgreSQL competitor intelligence store (overridable in unit tests)."""
+    return PostgresCompetitorStore(db_url)
+
+
+def get_market_research_provider() -> MarketResearchProvider:
+    """Provide Firecrawl (when FIRECRAWL_API_KEY is set) or Public HTTP fallback."""
+    return select_market_research_provider()
 
 
 def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
@@ -729,6 +776,7 @@ def seed_demo_workspace(
     apply_workspace_listing_rls_migration(db_url)
     apply_data_ingestion_migration(db_url)
     apply_v2_opportunities_migration(db_url)
+    apply_v2_competitors_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -1180,6 +1228,7 @@ def stream_v0_investigation(
                             "supervisor",
                             "analytics_agent",
                             "feedback_agent",
+                            "market_agent",
                             "single_agent_worker",
                             "synthesize_answer",
                         }:
@@ -1292,3 +1341,215 @@ def replay_investigation_events(
             detail="Investigation run not found in this workspace.",
         )
     return snapshot
+
+
+# ---------------------------------------------------------------------------
+# V2-S2: Module M05 — Competitive Intelligence & Market Research Endpoints
+# ---------------------------------------------------------------------------
+@router.get(
+    "/workspaces/{workspace_id}/competitors",
+    response_model=CompetitorListResponse,
+)
+def list_workspace_competitors(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    competitor_store: Annotated[CompetitorStore, Depends(get_competitor_store)],
+) -> CompetitorListResponse:
+    """List workspace-scoped competitor profiles with latest fetch/analysis status."""
+    items = competitor_store.list_profiles(workspace_id=auth_ctx.workspace_id)
+    return CompetitorListResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        items=items,
+        total_count=len(items),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/competitors",
+    response_model=CompetitorProfileRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_workspace_competitor(
+    body: CreateCompetitorRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_competitor_mutation_role)],
+    competitor_store: Annotated[CompetitorStore, Depends(get_competitor_store)],
+) -> CompetitorProfileRecord:
+    """Create a competitor profile after strict SSRF / public-HTTPS URL validation."""
+    try:
+        website_url = validate_public_https_url(body.website_url)
+        pricing_url = (
+            validate_public_https_url(body.pricing_url)
+            if body.pricing_url and body.pricing_url.strip()
+            else None
+        )
+        docs_url = (
+            validate_public_https_url(body.docs_url)
+            if body.docs_url and body.docs_url.strip()
+            else None
+        )
+    except InvalidResearchUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "INVALID_RESEARCH_URL", "message": str(exc)},
+        ) from exc
+
+    return competitor_store.create_profile(
+        workspace_id=auth_ctx.workspace_id,
+        created_by=auth_ctx.user.user_id,
+        name=body.name,
+        website_url=website_url,
+        pricing_url=pricing_url,
+        docs_url=docs_url,
+        notes=body.notes,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/competitors/{competitor_id}",
+    response_model=CompetitorDetailResponse,
+)
+def get_workspace_competitor_detail(
+    competitor_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    competitor_store: Annotated[CompetitorStore, Depends(get_competitor_store)],
+) -> CompetitorDetailResponse:
+    """Return competitor profile, dated snapshots, and latest structured analysis."""
+    detail = competitor_store.get_detail(
+        workspace_id=auth_ctx.workspace_id,
+        competitor_id=competitor_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "COMPETITOR_NOT_FOUND",
+                "message": "Competitor profile not found in this workspace.",
+            },
+        )
+    return CompetitorDetailResponse.model_validate(detail.model_dump())
+
+
+@router.post(
+    "/workspaces/{workspace_id}/competitors/{competitor_id}/research",
+    response_model=CompetitorDetailResponse,
+)
+def run_competitor_research(
+    competitor_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_competitor_mutation_role)],
+    competitor_store: Annotated[CompetitorStore, Depends(get_competitor_store)],
+    research_provider: Annotated[MarketResearchProvider, Depends(get_market_research_provider)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+) -> CompetitorDetailResponse:
+    """Fetch approved public URLs, persist dated snapshots, and run M05 analysis."""
+    detail = competitor_store.get_detail(
+        workspace_id=auth_ctx.workspace_id,
+        competitor_id=competitor_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "COMPETITOR_NOT_FOUND",
+                "message": "Competitor profile not found in this workspace.",
+            },
+        )
+
+    profile = detail.profile
+    candidate_urls: list[str] = []
+    for raw_url in (profile.website_url, profile.pricing_url, profile.docs_url):
+        if raw_url and raw_url.strip() and raw_url.strip() not in candidate_urls:
+            candidate_urls.append(raw_url.strip())
+
+    fetched_snapshots: list[MarketResearchSnapshot] = []
+    fetch_errors: list[str] = []
+    for target_url in candidate_urls:
+        try:
+            snap = research_provider.fetch_url(target_url)
+            competitor_store.add_snapshot(
+                workspace_id=auth_ctx.workspace_id,
+                competitor_id=competitor_id,
+                snapshot=snap,
+            )
+            fetched_snapshots.append(snap)
+        except InvalidResearchUrlError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={"code": "INVALID_RESEARCH_URL", "message": str(exc)},
+            ) from exc
+        except MarketResearchProviderError as exc:
+            fetch_errors.append(str(exc))
+
+    if not fetched_snapshots:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={
+                "code": "MARKET_RESEARCH_FETCH_FAILED",
+                "message": (
+                    "Failed to fetch any approved public URL for this competitor."
+                    + (f" Details: {'; '.join(fetch_errors)}" if fetch_errors else "")
+                ),
+            },
+        )
+
+    try:
+        analysis = analyze_competitor_snapshots(
+            competitor_name=profile.name,
+            website_url=profile.website_url,
+            snapshots=fetched_snapshots,
+            model_adapter=model_adapter,
+        )
+    except (AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during competitive intelligence analysis.",
+        ) from exc
+
+    if fetch_errors:
+        analysis.limitations.append(
+            f"Some approved URLs could not be fetched during this run: {'; '.join(fetch_errors)}"
+        )
+
+    source_refs = [
+        {
+            "source_url": s.source_url,
+            "fetched_at": s.fetched_at.isoformat(),
+            "provider": s.provider,
+        }
+        for s in fetched_snapshots
+    ]
+    competitor_store.save_analysis(
+        workspace_id=auth_ctx.workspace_id,
+        competitor_id=competitor_id,
+        analysis=analysis,
+        source_refs=source_refs,
+    )
+
+    refreshed = competitor_store.get_detail(
+        workspace_id=auth_ctx.workspace_id,
+        competitor_id=competitor_id,
+    )
+    assert refreshed is not None
+    return CompetitorDetailResponse.model_validate(refreshed.model_dump())
+
+
+@router.delete(
+    "/workspaces/{workspace_id}/competitors/{competitor_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_workspace_competitor(
+    competitor_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_competitor_mutation_role)],
+    competitor_store: Annotated[CompetitorStore, Depends(get_competitor_store)],
+) -> None:
+    """Delete a workspace-scoped competitor profile (cascades snapshots and analyses)."""
+    deleted = competitor_store.delete_profile(
+        workspace_id=auth_ctx.workspace_id,
+        competitor_id=competitor_id,
+    )
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "COMPETITOR_NOT_FOUND",
+                "message": "Competitor profile not found in this workspace.",
+            },
+        )

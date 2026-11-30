@@ -13,13 +13,16 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from app.db.competitors import CompetitorStore
 
 from app.integrations.embeddings.gemini_embedding import EmbeddingAdapter
 from app.orchestration.investigation_state import (
@@ -63,12 +66,16 @@ _PROHIBITED_CAUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _SUPERVISOR_SYSTEM_PROMPT = (
-    "You are the Supervisor agent for ProductPulse AI (V0 TaskFlow synthetic SaaS workspace). "
+    "You are the Supervisor agent for ProductPulse AI. "
     "Classify the user's product intelligence question and choose the minimal specialist route:\n"
     "- 'analytics_only': purely quantitative KPI/churn/MRR/segment metric questions.\n"
     "- 'feedback_only': purely qualitative customer support ticket/theme lookup questions.\n"
     "- 'both': investigative 'why' questions or any question needing both quantitative metrics "
     "and qualitative customer feedback.\n"
+    "- 'market_only': purely competitive intelligence / competitor pricing / public market questions.\n"
+    "- 'all': questions combining internal metrics/feedback with competitor comparisons.\n"
+    "Set `include_market=true` ONLY when the question mentions competitors, market positioning, "
+    "pricing comparisons, or competitive feature gaps; otherwise set `include_market=false`.\n"
     "Return a valid SupervisorPlan JSON object."
 )
 
@@ -199,6 +206,7 @@ def build_investigation_graph(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     budget: LoopBudgetConfig | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    competitor_store: CompetitorStore | None = None,
 ) -> Any:
     """Build and compile the POC-03 LangGraph StateGraph with runtime deps in closure.
 
@@ -333,24 +341,34 @@ def build_investigation_graph(
         )
         feedback_query = plan.feedback_query.strip() or state["query"]
         analytics_focus = plan.analytics_focus.strip() or state["query"]
+        include_market = bool(plan.include_market or plan.route in {"market_only", "all"})
         return {
             "intent": plan.intent.strip() or "product_investigation",
             "route": plan.route,
             "analytics_focus": analytics_focus,
             "feedback_query": feedback_query,
+            "include_market": include_market,
             "llm_call_count": int(state.get("llm_call_count", 0)) + 1,
             "agents_executed": ["supervisor"],
-            "step_events": [f"supervisor:route={plan.route}"],
+            "step_events": [f"supervisor:route={plan.route}:market={include_market}"],
             "llm_traces": [_extract_llm_trace(model_adapter)],
         }
 
     def route_specialists(state: InvestigationState) -> list[str]:
         route = state.get("route", "both")
+        include_market = bool(state.get("include_market", False))
+        if route == "market_only":
+            return ["market_agent"]
+        branches: list[str]
         if route == "analytics_only":
-            return ["analytics_agent"]
-        if route == "feedback_only":
-            return ["feedback_agent"]
-        return ["analytics_agent", "feedback_agent"]
+            branches = ["analytics_agent"]
+        elif route == "feedback_only":
+            branches = ["feedback_agent"]
+        else:
+            branches = ["analytics_agent", "feedback_agent"]
+        if include_market or route == "all":
+            branches.append("market_agent")
+        return branches
 
     def analytics_agent(state: InvestigationState) -> InvestigationState:
         scope = extract_analytics_worker_scope(state)
@@ -495,10 +513,89 @@ def build_investigation_graph(
             "tool_traces": traces,
         }
 
+    def market_agent(state: InvestigationState) -> InvestigationState:
+        """Optional 3rd parallel specialist reading cached workspace competitor analyses."""
+        ws_id = str(state["workspace_id"])
+        ds_ver = str(state.get("dataset_version") or DEFAULT_DATASET_VERSION)
+        input_hash = compute_node_input_hash(
+            "market_agent",
+            workspace_id=ws_id,
+            query=str(state["query"]),
+            dataset_version=ds_ver,
+        )
+        if _has_valid_frozen_record(state, node_name="market_agent", expected_hash=input_hash):
+            return {
+                "frozen_nodes_reused": ["market_agent"],
+                "agents_executed": ["market_agent"],
+                "step_events": ["market_agent:reused_frozen"],
+            }
+
+        t0 = time.perf_counter()
+        active_store = competitor_store
+        if active_store is None:
+            from app.db.competitors import PostgresCompetitorStore
+
+            active_store = PostgresCompetitorStore(db_url)
+
+        try:
+            records = active_store.list_cached_market_evidence(
+                workspace_id=uuid.UUID(ws_id),
+                limit=8,
+            )
+            tool_res: ToolResult[list[dict[str, Any]]] = (
+                ToolResult(
+                    tool_name="cached_market_intelligence",
+                    status="ok",
+                    data=records,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+                if records
+                else ToolResult(
+                    tool_name="cached_market_intelligence",
+                    status="empty",
+                    data=[],
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+            )
+        except Exception:
+            records = []
+            tool_res = ToolResult(
+                tool_name="cached_market_intelligence",
+                status="error",
+                error_code="MARKET_STORE_ERROR",
+                error_message="Unable to load cached workspace competitor intelligence.",
+                retryable=False,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        summary = (
+            f"Loaded {len(records)} cached public competitor intelligence brief(s) with dated source URLs."
+            if records
+            else "No cached competitor intelligence analyses exist in this workspace yet."
+        )
+        frozen_update = (
+            {"market_agent": _make_frozen_record("market_agent", input_hash)}
+            if tool_res.status != "error" and len(records) > 0
+            else {}
+        )
+        return {
+            "market_evidence": records,
+            "market_summary": summary,
+            "merged_evidence": records,
+            "frozen_nodes": frozen_update,
+            "agents_executed": ["market_agent"],
+            "step_events": [f"market_agent:items={len(records)}"],
+            "tool_traces": [_tool_result_to_trace(tool_res)],
+        }
+
     def merge_evidence(state: InvestigationState) -> InvestigationState:
         combined = merge_evidence_reducer(
             state.get("merged_evidence") or [],
-            [*(state.get("analytics_evidence") or []), *(state.get("feedback_evidence") or [])],
+            [
+                *(state.get("analytics_evidence") or []),
+                *(state.get("feedback_evidence") or []),
+                *(state.get("market_evidence") or []),
+            ],
         )
         return {
             "merged_evidence": combined,
@@ -521,6 +618,7 @@ def build_investigation_graph(
                 "subject": item.get("subject"),
                 "excerpt": item.get("excerpt"),
                 "category": item.get("category"),
+                "fetched_at": item.get("fetched_at"),
             }
             for item in evidence_bundle
         ]
@@ -543,6 +641,7 @@ def build_investigation_graph(
             f"Supervisor Route: {state.get('route')}\n"
             f"Analytics Summary: {state.get('analytics_summary', 'Not executed')}\n"
             f"Feedback Summary: {state.get('feedback_summary', 'Not executed')}\n"
+            f"Market Intelligence Summary: {state.get('market_summary', 'Not executed')}\n"
             f"Evidence Bundle (cite ONLY these evidence_id values):\n"
             f"{json.dumps(compact_bundle, indent=2)}"
             f"{repair_section}"
@@ -570,7 +669,11 @@ def build_investigation_graph(
 
         provenance_bad_ids: list[str] = []
         for item in merged:
-            if item.get("provenance") != "synthetic":
+            is_valid_market = (
+                item.get("source_type") == "market_research"
+                and item.get("provenance") == "public_web"
+            )
+            if item.get("provenance") != "synthetic" and not is_valid_market:
                 ev_id = str(item.get("evidence_id", "unknown"))
                 provenance_bad_ids.append(ev_id)
                 warnings.append(
@@ -772,6 +875,7 @@ def build_investigation_graph(
     builder.add_node("supervisor", supervisor)
     builder.add_node("analytics_agent", analytics_agent)
     builder.add_node("feedback_agent", feedback_agent)
+    builder.add_node("market_agent", market_agent)
     builder.add_node("merge_evidence", merge_evidence)
     builder.add_node("synthesize_answer", synthesize_answer)
     builder.add_node("validate_output", validate_output)
@@ -786,10 +890,11 @@ def build_investigation_graph(
     builder.add_conditional_edges(
         "supervisor",
         route_specialists,
-        ["analytics_agent", "feedback_agent"],
+        ["analytics_agent", "feedback_agent", "market_agent"],
     )
     builder.add_edge("analytics_agent", "merge_evidence")
     builder.add_edge("feedback_agent", "merge_evidence")
+    builder.add_edge("market_agent", "merge_evidence")
     builder.add_edge("merge_evidence", "synthesize_answer")
     builder.add_edge("synthesize_answer", "validate_output")
     builder.add_conditional_edges(
@@ -815,6 +920,7 @@ def run_v0_investigation_graph(
     execution_mode: ExecutionMode = "multi_agent",
     budget: LoopBudgetConfig | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    competitor_store: CompetitorStore | None = None,
 ) -> InvestigationState:
     """Compile and execute the POC-03 multi-agent or single-agent investigation StateGraph."""
     resolved_thread_id = thread_id or f"v0-inv-{uuid.uuid4()}"
@@ -825,6 +931,7 @@ def run_v0_investigation_graph(
         checkpointer=checkpointer,
         budget=budget,
         clock_fn=clock_fn,
+        competitor_store=competitor_store,
     )
     config: RunnableConfig = {"configurable": {"thread_id": resolved_thread_id}}
     initial_state: InvestigationState = {

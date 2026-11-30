@@ -9,6 +9,7 @@ import {
   ChevronDown,
   Database,
   FileText,
+  Globe,
   Layers,
   Lightbulb,
   Loader2,
@@ -158,6 +159,7 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
     { label: "Product Analytics", href: `/workspace/${workspaceId}/analytics`, icon: TrendingUp },
     { label: "Opportunity Hub", href: `/workspace/${workspaceId}/opportunities`, icon: Lightbulb },
     { label: "Roadmap", href: `/workspace/${workspaceId}/roadmap`, icon: Layers },
+    { label: "Market Intelligence", href: `/workspace/${workspaceId}/competitors`, icon: Globe },
     { label: "Data Sources", href: `/workspace/${workspaceId}/sources`, icon: Database },
     { label: "Settings", href: `/workspace/${workspaceId}/settings`, icon: Settings },
   ];
@@ -293,12 +295,10 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
 
             <div className="pt-4">
               <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Upcoming V2 / V3
+                Upcoming V3
               </p>
-              {[
-                { label: "Market Intelligence", icon: Layers, tag: "V2" },
-                { label: "Product Artifacts", icon: FileText, tag: "V3" },
-              ].map(({ label, icon: Icon, tag }) => (
+              {[{ label: "Product Artifacts", icon: FileText, tag: "V3" }].map(
+                ({ label, icon: Icon, tag }) => (
                 <div
                   key={label}
                   aria-disabled="true"

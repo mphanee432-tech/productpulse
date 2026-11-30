@@ -28,6 +28,11 @@ from app.db.analytics import (
 from app.db.analytics import (
     WorkspaceAnalyticsResponse as WorkspaceAnalyticsResponse,
 )
+from app.db.competitors import (
+    CompetitorAnalysisRecord,
+    CompetitorProfileRecord,
+    CompetitorSnapshotRecord,
+)
 from app.db.feedback import (
     FeedbackCountBucket as FeedbackCountBucket,
 )
@@ -261,3 +266,23 @@ class V0InvestigationResponse(BaseModel):
     feedback_evidence: list[RetrievedEvidence]
     limitations: list[str]
     execution_trace: ExecutionTraceSummary = Field(default_factory=ExecutionTraceSummary)
+
+
+class CreateCompetitorRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    website_url: str = Field(min_length=8, max_length=500)
+    pricing_url: str | None = Field(default=None, max_length=500)
+    docs_url: str | None = Field(default=None, max_length=500)
+    notes: str = Field(default="", max_length=1000)
+
+
+class CompetitorListResponse(BaseModel):
+    workspace_id: str
+    items: list[CompetitorProfileRecord]
+    total_count: int
+
+
+class CompetitorDetailResponse(BaseModel):
+    profile: CompetitorProfileRecord
+    snapshots: list[CompetitorSnapshotRecord] = Field(default_factory=list)
+    latest_analysis: CompetitorAnalysisRecord | None = None
