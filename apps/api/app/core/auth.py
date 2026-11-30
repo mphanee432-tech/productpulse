@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,8 +21,15 @@ from pydantic import BaseModel
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.db.rls_poc import tenant_scoped_cursor
 
+logger = logging.getLogger(__name__)
+
 AUTH_REQUIRED_CODE = "AUTH_REQUIRED"
+AUTH_SERVICE_UNAVAILABLE_CODE = "AUTH_SERVICE_UNAVAILABLE"
 WORKSPACE_ACCESS_DENIED_CODE = "WORKSPACE_ACCESS_DENIED"
+
+DEFAULT_AUTH_TIMEOUT_SECONDS = 10.0
+DEFAULT_JWT_CACHE_TTL_SECONDS = 30.0
+DEFAULT_JWT_CACHE_MAX_SIZE = 512
 
 WorkspaceRole = Literal["admin", "pm", "analyst", "viewer"]
 ALL_WORKSPACE_ROLES: frozenset[str] = frozenset({"admin", "pm", "analyst", "viewer"})
@@ -31,6 +43,80 @@ AUTH_MIGRATION_PATH = REPO_ROOT / "supabase" / "migrations" / "0003_v0_workspace
 
 class AuthenticationError(RuntimeError):
     """Raised when a Supabase Bearer JWT is missing, malformed, expired, or invalid."""
+
+
+class AuthServiceUnavailableError(RuntimeError):
+    """Raised when Supabase Auth is transiently unreachable, timed out, or rate-limited."""
+
+
+class _VerifiedTokenCache:
+    """Thread-safe, bounded TTL cache keyed by SHA-256 token hash (never stores raw JWTs)."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_JWT_CACHE_TTL_SECONDS,
+        max_size: int = DEFAULT_JWT_CACHE_MAX_SIZE,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, AuthenticatedUser]] = OrderedDict()
+
+    @staticmethod
+    def _hash_key(supabase_url: str, token: str) -> str:
+        raw = f"{supabase_url.rstrip('/')}\n{token}".encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    def get(
+        self,
+        *,
+        supabase_url: str,
+        token: str,
+        now: float,
+    ) -> AuthenticatedUser | None:
+        key = self._hash_key(supabase_url, token)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, user = entry
+            if now >= expires_at:
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            return user
+
+    def set(
+        self,
+        *,
+        supabase_url: str,
+        token: str,
+        user: AuthenticatedUser,
+        now: float,
+        ttl_seconds: float | None = None,
+    ) -> None:
+        ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
+        if ttl <= 0:
+            return
+        key = self._hash_key(supabase_url, token)
+        with self._lock:
+            self._entries[key] = (now + ttl, user)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_size:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_JWT_CACHE = _VerifiedTokenCache()
+
+
+def clear_jwt_verification_cache() -> None:
+    """Clear the in-memory verified JWT cache (for tests or forced revocation)."""
+    _JWT_CACHE.clear()
 
 
 class AuthenticatedUser(BaseModel):
@@ -74,30 +160,74 @@ def verify_supabase_jwt(
     *,
     supabase_url: str,
     publishable_key: str,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = DEFAULT_AUTH_TIMEOUT_SECONDS,
+    use_cache: bool = True,
+    cache_ttl_seconds: float = DEFAULT_JWT_CACHE_TTL_SECONDS,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> AuthenticatedUser:
     """Verify a Supabase Bearer JWT via `GET {SUPABASE_URL}/auth/v1/user`.
 
     Uses strictly `SUPABASE_PUBLISHABLE_KEY` (never `service_role` keys) and never
-    includes raw tokens in logs or error messages.
+    includes raw tokens in logs, cache keys, or error messages.
+    Separates invalid/expired tokens (`AuthenticationError` -> 401) from transient
+    Supabase Auth network/timeout/5xx/429 errors (`AuthServiceUnavailableError` -> 503).
     """
     cleaned = token.strip()
     if not cleaned:
         raise AuthenticationError("Empty Bearer token.")
 
-    url = f"{supabase_url.rstrip('/')}/auth/v1/user"
-    try:
-        response = httpx.get(
-            url,
-            headers={
-                "apikey": publishable_key,
-                "Authorization": f"Bearer {cleaned}",
-            },
-            timeout=timeout_seconds,
-        )
-    except httpx.HTTPError as exc:
-        raise AuthenticationError("Supabase Auth verification request failed.") from exc
+    now = clock_fn()
+    if use_cache:
+        cached = _JWT_CACHE.get(supabase_url=supabase_url, token=cleaned, now=now)
+        if cached is not None:
+            return cached
 
+    url = f"{supabase_url.rstrip('/')}/auth/v1/user"
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {cleaned}",
+    }
+
+    response: httpx.Response | None = None
+    last_exc: httpx.HTTPError | None = None
+    for attempt in range(2):
+        try:
+            response = httpx.get(url, headers=headers, timeout=timeout_seconds)
+            last_exc = None
+            break
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                logger.warning(
+                    "Transient Supabase Auth %s on attempt 1; retrying once.",
+                    type(exc).__name__,
+                )
+                sleep_fn(0.25)
+                continue
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            break
+
+    if last_exc is not None or response is None:
+        logger.warning(
+            "Supabase Auth verification unavailable due to %s.",
+            type(last_exc).__name__ if last_exc is not None else "unknown_error",
+        )
+        raise AuthServiceUnavailableError(
+            "Supabase Auth verification service is temporarily unavailable."
+        ) from last_exc
+
+    if response.status_code in (401, 403):
+        raise AuthenticationError("Supabase Auth rejected the Bearer token.")
+    if response.status_code == 429 or response.status_code >= 500:
+        logger.warning(
+            "Supabase Auth returned transient HTTP %s during token verification.",
+            response.status_code,
+        )
+        raise AuthServiceUnavailableError(
+            f"Supabase Auth temporarily unavailable (HTTP {response.status_code})."
+        )
     if response.status_code != 200:
         raise AuthenticationError("Supabase Auth rejected the Bearer token.")
 
@@ -111,7 +241,16 @@ def verify_supabase_jwt(
     except (ValueError, TypeError, AttributeError) as exc:
         raise AuthenticationError("Malformed user payload from Supabase Auth.") from exc
 
-    return AuthenticatedUser(user_id=user_uuid, email=email)
+    user = AuthenticatedUser(user_id=user_uuid, email=email)
+    if use_cache:
+        _JWT_CACHE.set(
+            supabase_url=supabase_url,
+            token=cleaned,
+            user=user,
+            now=clock_fn(),
+            ttl_seconds=cache_ttl_seconds,
+        )
+    return user
 
 
 def lookup_active_workspace_role(
@@ -229,6 +368,14 @@ def get_current_user(
         )
     try:
         return verifier(token)
+    except AuthServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": AUTH_SERVICE_UNAVAILABLE_CODE,
+                "message": "Authentication service temporarily unavailable. Please retry.",
+            },
+        ) from exc
     except AuthenticationError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

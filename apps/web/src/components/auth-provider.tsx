@@ -16,6 +16,7 @@ import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 interface AuthContextValue {
   session: Session | null;
   accessToken: string;
+  isLoading: boolean;
   authLoading: boolean;
   supabaseReady: boolean;
   signOut: () => Promise<void>;
@@ -45,13 +46,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthLoading(false);
     });
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!mounted) {
         return;
       }
       setSession(nextSession);
-      if (!nextSession) {
+      setAuthLoading(false);
+      if (event === "SIGNED_OUT" || !nextSession) {
         queryClient.clear();
+        return;
+      }
+      if (event === "TOKEN_REFRESHED" || event === "SIGNED_IN") {
+        // Recover any queries that previously errored before a fresh valid token arrived
+        void queryClient.invalidateQueries({
+          predicate: (query) => query.state.status === "error",
+        });
       }
     });
 
@@ -81,6 +90,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         session,
         accessToken: session?.access_token ?? "",
+        isLoading: authLoading,
         authLoading,
         supabaseReady,
         signOut,

@@ -344,3 +344,151 @@ class TestPoc05AuthMigrationAndRbac:
         )
         assert resp_seed.status_code == 200
         assert enrolled_calls == [(DEMO_WORKSPACE_ID, user_id, "admin")]
+
+
+class TestJwtVerificationCacheAndResilience:
+    """Verify TTL caching, 401 non-caching, TTL expiry, and 503 separation."""
+
+    def test_invalid_token_returns_401_and_is_never_cached(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.core.auth import clear_jwt_verification_cache, verify_supabase_jwt
+
+        clear_jwt_verification_cache()
+        calls = {"count": 0}
+
+        def _fake_get(*_args: Any, **_kwargs: Any) -> Any:
+            calls["count"] += 1
+
+            class _Resp:
+                status_code = 401
+
+                def json(self) -> dict[str, Any]:
+                    return {"error": "invalid_jwt"}
+
+            return _Resp()
+
+        monkeypatch.setattr("app.core.auth.httpx.get", _fake_get)
+
+        for _ in range(2):
+            with pytest.raises(AuthenticationError):
+                verify_supabase_jwt(
+                    "bad-token",
+                    supabase_url="https://demo.supabase.co",
+                    publishable_key="sb_publishable_test",
+                )
+        assert calls["count"] == 2
+
+    def test_valid_token_cache_hit_and_ttl_expiry_reverification(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.core.auth import clear_jwt_verification_cache, verify_supabase_jwt
+
+        clear_jwt_verification_cache()
+        uid = uuid.uuid4()
+        calls = {"count": 0}
+        now = {"t": 100.0}
+
+        def _fake_get(*_args: Any, **_kwargs: Any) -> Any:
+            calls["count"] += 1
+
+            class _Resp:
+                status_code = 200
+
+                def json(self) -> dict[str, Any]:
+                    return {"id": str(uid), "email": "demo@productpulse.local"}
+
+            return _Resp()
+
+        monkeypatch.setattr("app.core.auth.httpx.get", _fake_get)
+
+        # First call hits upstream
+        user1 = verify_supabase_jwt(
+            "valid-jwt-token",
+            supabase_url="https://demo.supabase.co",
+            publishable_key="sb_publishable_test",
+            cache_ttl_seconds=30.0,
+            clock_fn=lambda: now["t"],
+        )
+        assert user1.user_id == uid
+        assert calls["count"] == 1
+
+        # Second call within 30s TTL hits cache (zero extra upstream calls)
+        now["t"] = 120.0
+        user2 = verify_supabase_jwt(
+            "valid-jwt-token",
+            supabase_url="https://demo.supabase.co",
+            publishable_key="sb_publishable_test",
+            cache_ttl_seconds=30.0,
+            clock_fn=lambda: now["t"],
+        )
+        assert user2.user_id == uid
+        assert calls["count"] == 1
+
+        # After TTL expires (>= 130.0), upstream is re-verified
+        now["t"] = 131.0
+        user3 = verify_supabase_jwt(
+            "valid-jwt-token",
+            supabase_url="https://demo.supabase.co",
+            publishable_key="sb_publishable_test",
+            cache_ttl_seconds=30.0,
+            clock_fn=lambda: now["t"],
+        )
+        assert user3.user_id == uid
+        assert calls["count"] == 2
+        clear_jwt_verification_cache()
+
+    def test_transient_timeout_retries_once_and_maps_persistent_outage_to_503(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import httpx
+
+        from app.core.auth import (
+            AUTH_SERVICE_UNAVAILABLE_CODE,
+            AuthServiceUnavailableError,
+            clear_jwt_verification_cache,
+            verify_supabase_jwt,
+        )
+
+        clear_jwt_verification_cache()
+        attempts = {"count": 0}
+
+        def _always_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            attempts["count"] += 1
+            raise httpx.ReadTimeout("timed out")
+
+        monkeypatch.setattr("app.core.auth.httpx.get", _always_timeout)
+
+        with pytest.raises(AuthServiceUnavailableError):
+            verify_supabase_jwt(
+                "transient-jwt",
+                supabase_url="https://demo.supabase.co",
+                publishable_key="sb_publishable_test",
+                sleep_fn=lambda _s: None,
+            )
+        # 1 initial attempt + 1 bounded retry = 2
+        assert attempts["count"] == 2
+
+        # Verify FastAPI maps AuthServiceUnavailableError to 503 (NOT 401 AUTH_REQUIRED)
+        from app.main import app as fastapi_app
+
+        ws = uuid.uuid4()
+
+        def _failing_verifier(_token: str) -> AuthenticatedUser:
+            raise AuthServiceUnavailableError("Supabase Auth timed out")
+
+        fastapi_app.dependency_overrides[get_jwt_verifier] = lambda: _failing_verifier
+        fastapi_app.dependency_overrides[get_database_url] = lambda: "postgresql://stub/db"
+        try:
+            client = TestClient(fastapi_app)
+            resp = client.get(
+                f"/api/v1/workspaces/{ws}",
+                headers={"Authorization": "Bearer transient-jwt"},
+            )
+            assert resp.status_code == 503
+            assert resp.json()["detail"]["code"] == AUTH_SERVICE_UNAVAILABLE_CODE
+        finally:
+            fastapi_app.dependency_overrides.clear()

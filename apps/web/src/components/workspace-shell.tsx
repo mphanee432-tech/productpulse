@@ -80,12 +80,16 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
     queryKey: ["workspaces", session?.user.id ?? "anon"],
     queryFn: ({ signal }) => fetchWorkspaces(accessToken, signal),
     enabled: Boolean(accessToken),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const detailQuery = useQuery({
     queryKey: ["workspace-detail", workspaceId],
     queryFn: ({ signal }) => fetchWorkspaceDetail(workspaceId, accessToken, signal),
     enabled: Boolean(accessToken && workspaceId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const createMutation = useMutation({

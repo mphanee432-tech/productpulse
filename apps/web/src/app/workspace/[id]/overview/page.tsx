@@ -23,6 +23,8 @@ export default function WorkspaceOverviewPage() {
     queryKey: ["workspace-metrics", workspaceId],
     queryFn: ({ signal }) => fetchWorkspaceMetrics(workspaceId, accessToken, signal),
     enabled: Boolean(accessToken && workspaceId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const metrics = metricsQuery.data;
@@ -74,7 +76,7 @@ export default function WorkspaceOverviewPage() {
           <p className="mt-1.5 text-xs text-slate-500">
             {workspace?.workspace_type === "synthetic"
               ? "Click 'Seed / Verify Demo Data' in the top bar to populate the TaskFlow Scenario S01 dataset."
-              : "Connect CSV uploads or GitHub issues in Data Sources (arriving in V1-S1B) to populate real-world metrics."}
+              : "Connect CSV uploads or GitHub issues in Data Sources to index real-world customer feedback."}
           </p>
           <div className="mt-4 flex justify-center gap-3">
             <Link
