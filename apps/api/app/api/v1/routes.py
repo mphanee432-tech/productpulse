@@ -22,6 +22,8 @@ from app.api.v1.schemas import (
     HealthResponse,
     IngestionJobListResponse,
     IngestionRunResponse,
+    InvestigationHistoryListResponse,
+    InvestigationRunDetailResponse,
     InvestigationSynthesisOutput,
     MonthlyChurnPoint,
     V0InvestigationRequest,
@@ -723,6 +725,59 @@ def _build_investigation_response(
     )
 
 
+@router.get(
+    "/workspaces/{workspace_id}/investigations",
+    response_model=InvestigationHistoryListResponse,
+)
+def list_workspace_investigations(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    run_status: Annotated[str | None, Query(alias="status", max_length=32)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> InvestigationHistoryListResponse:
+    """List persisted investigation runs for the workspace (newest first, $0 LLM cost)."""
+    items, total_count = event_store.list_runs(
+        workspace_id=auth_ctx.workspace_id,
+        status=run_status,
+        limit=limit,
+        offset=offset,
+    )
+    return InvestigationHistoryListResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        items=items,
+        total_count=total_count,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items)) < total_count,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/investigations/{investigation_id}",
+    response_model=InvestigationRunDetailResponse,
+)
+def get_workspace_investigation_detail(
+    investigation_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+) -> InvestigationRunDetailResponse:
+    """Return full persisted investigation detail (synthesis, evidence, trace, events)."""
+    detail = event_store.get_run_detail(
+        workspace_id=auth_ctx.workspace_id,
+        investigation_id=investigation_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "INVESTIGATION_NOT_FOUND",
+                "message": "Investigation run not found in this workspace.",
+            },
+        )
+    return InvestigationRunDetailResponse.model_validate(detail.model_dump())
+
+
 @router.post(
     "/workspaces/{workspace_id}/investigations/v0",
     response_model=V0InvestigationResponse,
@@ -734,6 +789,7 @@ def run_v0_investigation(
     checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
     model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
     tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
 ) -> V0InvestigationResponse:
     """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
@@ -745,8 +801,18 @@ def run_v0_investigation(
             detail="Query must contain at least 3 non-whitespace characters.",
         )
 
-    thread_id = f"v0-inv-{uuid.uuid4()}"
+    investigation_id = uuid.uuid4()
+    thread_id = f"v0-inv-{investigation_id}"
     start_time = time.perf_counter()
+
+    event_store.create_run(
+        investigation_id=investigation_id,
+        workspace_id=workspace_id,
+        created_by=auth_ctx.user.user_id,
+        query=cleaned_query,
+        execution_mode=body.execution_mode,
+        status="RUNNING",
+    )
 
     try:
         with open_postgres_checkpointer(checkpoint_db_url, run_setup=True) as checkpointer:
@@ -763,8 +829,20 @@ def run_v0_investigation(
                 execution_mode=body.execution_mode,
             )
     except ValueError as exc:
+        event_store.complete_run(
+            investigation_id=investigation_id,
+            workspace_id=workspace_id,
+            status="FAILED",
+            result_payload=None,
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError) as exc:
+        event_store.complete_run(
+            investigation_id=investigation_id,
+            workspace_id=workspace_id,
+            status="FAILED",
+            result_payload=None,
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI provider failed during multi-agent investigation.",
@@ -779,8 +857,14 @@ def run_v0_investigation(
         default_execution_mode=body.execution_mode,
         total_latency_ms=total_latency_ms,
     )
+    event_store.complete_run(
+        investigation_id=investigation_id,
+        workspace_id=workspace_id,
+        status=response.outcome,
+        result_payload=response.model_dump(),
+    )
     tracer.record_investigation(
-        investigation_id=thread_id,
+        investigation_id=str(investigation_id),
         workspace_id=str(workspace_id),
         query=cleaned_query,
         execution_trace=response.execution_trace,

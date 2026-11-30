@@ -698,3 +698,83 @@ export async function fetchWorkspaceAnalytics(
   );
   return parseJsonOrThrow<WorkspaceAnalyticsResponse>(response);
 }
+
+export interface InvestigationRunSummary {
+  id: string;
+  workspace_id: string;
+  query: string;
+  execution_mode: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  evidence_count: number;
+  total_latency_ms: number | null;
+  loop_exit_reason: string | null;
+  summary_preview: string | null;
+}
+
+export interface InvestigationHistoryListResponse {
+  workspace_id: string;
+  items: InvestigationRunSummary[];
+  total_count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface InvestigationRunDetailResponse {
+  id: string;
+  workspace_id: string;
+  query: string;
+  execution_mode: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  result_payload: V0InvestigationResponse | null;
+  events: RunEventRecord[];
+}
+
+export interface InvestigationHistoryParams {
+  status?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchInvestigationHistory(
+  workspaceId: string,
+  params: InvestigationHistoryParams,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<InvestigationHistoryListResponse> {
+  const qs = new URLSearchParams();
+  if (params.status) qs.set("status", params.status);
+  qs.set("limit", String(params.limit ?? 20));
+  qs.set("offset", String(params.offset ?? 0));
+
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations?${qs.toString()}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<InvestigationHistoryListResponse>(response);
+}
+
+export async function fetchInvestigationDetail(
+  workspaceId: string,
+  investigationId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<InvestigationRunDetailResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/${investigationId}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<InvestigationRunDetailResponse>(response);
+}

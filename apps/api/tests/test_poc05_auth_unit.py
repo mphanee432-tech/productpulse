@@ -79,6 +79,11 @@ def _build_auth_test_client(
     )
     app.dependency_overrides[get_model_adapter] = lambda: _StubModelAdapter()
     app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+    from app.api.v1.routes import get_run_event_store
+    from app.db.run_events import InMemoryRunEventStore
+
+    store = InMemoryRunEventStore()
+    app.dependency_overrides[get_run_event_store] = lambda: store
 
     def _fake_verify(token: str) -> AuthenticatedUser:
         if token not in valid_tokens:

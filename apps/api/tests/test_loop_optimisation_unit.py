@@ -472,6 +472,11 @@ class TestPhase2LoopOptimisationFaultInjection:
         app.dependency_overrides[get_checkpoint_database_url] = lambda: "postgresql://u:SECRET_CP@localhost:5432/db"
         app.dependency_overrides[get_model_adapter] = lambda: adapter
         app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+        from app.api.v1.routes import get_run_event_store
+        from app.db.run_events import InMemoryRunEventStore
+
+        store = InMemoryRunEventStore()
+        app.dependency_overrides[get_run_event_store] = lambda: store
         app.dependency_overrides[get_jwt_verifier] = lambda: (lambda _token: test_user)
         app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: "admin")
 

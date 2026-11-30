@@ -41,6 +41,7 @@ from app.db.feedback import (
     FeedbackThemesResponse as FeedbackThemesResponse,
 )
 from app.db.ingestion import DataSourceRecord, IngestionJobRecord
+from app.db.run_events import InvestigationRunDetail, InvestigationRunSummary
 from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (
     ExecutionMode,
@@ -121,6 +122,19 @@ class IngestionJobListResponse(BaseModel):
 class IngestionRunResponse(BaseModel):
     source: DataSourceRecord
     job: IngestionJobRecord
+
+
+class InvestigationHistoryListResponse(BaseModel):
+    workspace_id: str
+    items: list[InvestigationRunSummary] = Field(default_factory=list)
+    total_count: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class InvestigationRunDetailResponse(InvestigationRunDetail):
+    pass
 
 
 class DemoSeedSummary(BaseModel):

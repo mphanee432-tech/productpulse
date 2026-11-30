@@ -38,6 +38,81 @@ class RunEventsSnapshot(BaseModel):
     result_payload: dict[str, Any] | None = None
 
 
+class InvestigationRunSummary(BaseModel):
+    """Lightweight persisted investigation summary for history list & Overview widget."""
+
+    id: str
+    workspace_id: str
+    query: str
+    execution_mode: str
+    status: str
+    created_at: str
+    completed_at: str | None = None
+    evidence_count: int = 0
+    total_latency_ms: float | None = None
+    loop_exit_reason: str | None = None
+    summary_preview: str | None = None
+
+
+class InvestigationRunDetail(BaseModel):
+    """Full persisted investigation detail with validated result payload and ordered events."""
+
+    id: str
+    workspace_id: str
+    query: str
+    execution_mode: str
+    status: str
+    created_at: str
+    completed_at: str | None = None
+    result_payload: dict[str, Any] | None = None
+    events: list[RunEventRecord] = Field(default_factory=list)
+
+
+def _extract_summary_fields(
+    raw_payload: Any,
+) -> tuple[int, float | None, str | None, str | None]:
+    """Safely extract lightweight telemetry from persisted `result_payload` JSONB."""
+    if not isinstance(raw_payload, dict):
+        return (0, None, None, None)
+
+    metrics = raw_payload.get("metrics_evidence")
+    feedback = raw_payload.get("feedback_evidence")
+    evidence_count = (len(metrics) if isinstance(metrics, list) else 0) + (
+        len(feedback) if isinstance(feedback, list) else 0
+    )
+
+    trace = raw_payload.get("execution_trace")
+    total_latency_ms: float | None = None
+    loop_exit_reason: str | None = None
+    if isinstance(trace, dict):
+        raw_lat = trace.get("total_latency_ms")
+        if isinstance(raw_lat, (int, float)):
+            total_latency_ms = float(raw_lat)
+        raw_reason = trace.get("loop_exit_reason")
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            loop_exit_reason = raw_reason.strip()
+
+    synthesis = raw_payload.get("synthesis")
+    summary_preview: str | None = None
+    if isinstance(synthesis, dict):
+        exec_sum = str(synthesis.get("executive_summary") or "").strip()
+        if exec_sum:
+            cleaned = " ".join(exec_sum.split())
+            summary_preview = cleaned if len(cleaned) <= 180 else cleaned[:177].rstrip() + "..."
+
+    return (evidence_count, total_latency_ms, loop_exit_reason, summary_preview)
+
+
+def _iso_or_str(val: Any) -> str:
+    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
+def _iso_opt(val: Any) -> str | None:
+    if val is None:
+        return None
+    return _iso_or_str(val)
+
+
 class RunEventStore(Protocol):
     """Persistence contract for investigation runs and ordered SSE events."""
 
@@ -78,6 +153,22 @@ class RunEventStore(Protocol):
         workspace_id: uuid.UUID,
         after_sequence: int = 0,
     ) -> RunEventsSnapshot | None: ...
+
+    def list_runs(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[InvestigationRunSummary], int]: ...
+
+    def get_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> InvestigationRunDetail | None: ...
 
 
 def load_investigation_events_migration_sql() -> str:
@@ -249,6 +340,126 @@ class PostgresRunEventStore:
             result_payload=dict(raw_result) if isinstance(raw_result, dict) else None,
         )
 
+    def list_runs(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[InvestigationRunSummary], int]:
+        ws_str = str(workspace_id)
+        status_clean = status.strip().upper() if status and status.strip() else None
+
+        where_clauses = ["workspace_id = %s::uuid"]
+        params: list[Any] = [ws_str]
+        if status_clean is not None:
+            where_clauses.append("UPPER(status) = %s")
+            params.append(status_clean)
+        where_sql = " AND ".join(where_clauses)
+
+        count_sql = f"""
+            SELECT COUNT(*) AS total_count
+            FROM public.investigation_runs
+            WHERE {where_sql}
+        """
+        list_sql = f"""
+            SELECT id, workspace_id, query, execution_mode, status,
+                   result_payload, created_at, completed_at
+            FROM public.investigation_runs
+            WHERE {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s OFFSET %s
+        """
+
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(count_sql, tuple(params))
+            count_row = cur.fetchone() or {"total_count": 0}
+            total_count = int(count_row["total_count"] or 0)
+
+            cur.execute(list_sql, (*params, limit, offset))
+            rows = cur.fetchall()
+
+        items: list[InvestigationRunSummary] = []
+        for row in rows:
+            ev_count, lat_ms, exit_reason, preview = _extract_summary_fields(
+                row.get("result_payload")
+            )
+            items.append(
+                InvestigationRunSummary(
+                    id=str(row["id"]),
+                    workspace_id=str(row["workspace_id"]),
+                    query=str(row["query"]),
+                    execution_mode=str(row["execution_mode"]),
+                    status=str(row["status"]),
+                    created_at=_iso_or_str(row["created_at"]),
+                    completed_at=_iso_opt(row.get("completed_at")),
+                    evidence_count=ev_count,
+                    total_latency_ms=lat_ms,
+                    loop_exit_reason=exit_reason,
+                    summary_preview=preview,
+                )
+            )
+        return (items, total_count)
+
+    def get_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> InvestigationRunDetail | None:
+        ws_str = str(workspace_id)
+        inv_str = str(investigation_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(
+                """
+                SELECT id, workspace_id, query, execution_mode, status,
+                       result_payload, created_at, completed_at
+                FROM public.investigation_runs
+                WHERE id = %s::uuid AND workspace_id = %s::uuid
+                """,
+                (inv_str, ws_str),
+            )
+            run_row = cur.fetchone()
+            if run_row is None:
+                return None
+
+            cur.execute(
+                """
+                SELECT sequence, event_type, event_payload, created_at
+                FROM public.run_events
+                WHERE investigation_id = %s::uuid
+                  AND workspace_id = %s::uuid
+                ORDER BY sequence ASC
+                """,
+                (inv_str, ws_str),
+            )
+            event_rows = cur.fetchall()
+
+        events = [
+            RunEventRecord(
+                sequence=int(r["sequence"]),
+                event_type=str(r["event_type"]),
+                event_payload=dict(r["event_payload"]),
+                created_at=_iso_or_str(r["created_at"]),
+            )
+            for r in event_rows
+        ]
+        raw_result = run_row.get("result_payload")
+        return InvestigationRunDetail(
+            id=str(run_row["id"]),
+            workspace_id=str(run_row["workspace_id"]),
+            query=str(run_row["query"]),
+            execution_mode=str(run_row["execution_mode"]),
+            status=str(run_row["status"]),
+            created_at=_iso_or_str(run_row["created_at"]),
+            completed_at=_iso_opt(run_row.get("completed_at")),
+            result_payload=dict(raw_result) if isinstance(raw_result, dict) else None,
+            events=events,
+        )
+
 
 class InMemoryRunEventStore:
     """In-memory tenant-scoped event store for fast offline unit tests."""
@@ -256,6 +467,7 @@ class InMemoryRunEventStore:
     def __init__(self) -> None:
         self._runs: dict[tuple[str, str], dict[str, Any]] = {}
         self._events: dict[tuple[str, str], list[RunEventRecord]] = {}
+        self._order_counter: int = 0
 
     def create_run(
         self,
@@ -268,6 +480,7 @@ class InMemoryRunEventStore:
         status: str = "RUNNING",
     ) -> None:
         key = (str(workspace_id), str(investigation_id))
+        self._order_counter += 1
         self._runs[key] = {
             "id": str(investigation_id),
             "workspace_id": str(workspace_id),
@@ -276,6 +489,9 @@ class InMemoryRunEventStore:
             "execution_mode": execution_mode,
             "status": status,
             "result_payload": None,
+            "created_at": datetime.now(UTC).isoformat(),
+            "completed_at": None,
+            "_order": self._order_counter,
         }
         self._events.setdefault(key, [])
 
@@ -315,6 +531,7 @@ class InMemoryRunEventStore:
             self._runs[key]["result_payload"] = (
                 dict(result_payload) if result_payload is not None else None
             )
+            self._runs[key]["completed_at"] = datetime.now(UTC).isoformat()
 
     def get_events_after(
         self,
@@ -334,4 +551,67 @@ class InMemoryRunEventStore:
             status=run["status"],
             events=events,
             result_payload=run["result_payload"],
+        )
+
+    def list_runs(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[InvestigationRunSummary], int]:
+        ws_str = str(workspace_id)
+        status_clean = status.strip().upper() if status and status.strip() else None
+        matching = [
+            run
+            for (r_ws, _r_id), run in self._runs.items()
+            if r_ws == ws_str
+            and (status_clean is None or str(run["status"]).upper() == status_clean)
+        ]
+        matching.sort(key=lambda r: (int(r.get("_order", 0)), str(r["created_at"])), reverse=True)
+        total_count = len(matching)
+        page = matching[offset : offset + limit]
+        items: list[InvestigationRunSummary] = []
+        for run in page:
+            ev_count, lat_ms, exit_reason, preview = _extract_summary_fields(
+                run.get("result_payload")
+            )
+            items.append(
+                InvestigationRunSummary(
+                    id=str(run["id"]),
+                    workspace_id=str(run["workspace_id"]),
+                    query=str(run["query"]),
+                    execution_mode=str(run["execution_mode"]),
+                    status=str(run["status"]),
+                    created_at=str(run["created_at"]),
+                    completed_at=run.get("completed_at"),
+                    evidence_count=ev_count,
+                    total_latency_ms=lat_ms,
+                    loop_exit_reason=exit_reason,
+                    summary_preview=preview,
+                )
+            )
+        return (items, total_count)
+
+    def get_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> InvestigationRunDetail | None:
+        key = (str(workspace_id), str(investigation_id))
+        run = self._runs.get(key)
+        if run is None:
+            return None
+        return InvestigationRunDetail(
+            id=str(run["id"]),
+            workspace_id=str(run["workspace_id"]),
+            query=str(run["query"]),
+            execution_mode=str(run["execution_mode"]),
+            status=str(run["status"]),
+            created_at=str(run["created_at"]),
+            completed_at=run.get("completed_at"),
+            result_payload=run.get("result_payload"),
+            events=list(self._events.get(key, [])),
         )
