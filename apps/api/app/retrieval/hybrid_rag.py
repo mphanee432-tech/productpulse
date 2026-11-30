@@ -36,7 +36,7 @@ EXCERPT_MAX_CHARS = 240
 
 
 class RetrievedEvidence(BaseModel):
-    """Grounded support-ticket evidence item produced by Hybrid RAG."""
+    """Grounded support-ticket or ingested feedback evidence item produced by Hybrid RAG."""
 
     ticket_id: str
     subject: str
@@ -49,7 +49,9 @@ class RetrievedEvidence(BaseModel):
     fts_rank: int | None = None
     source_ref: str
     dataset_version: str
-    provenance: Literal["synthetic"] = "synthetic"
+    provenance: Literal["synthetic", "real_world", "customer_uploaded"] = "synthetic"
+    source_url: str | None = None
+    external_id: str | None = None
     limitations: list[str] = Field(
         default_factory=lambda: [
             *DEFAULT_SYNTHETIC_LIMITATIONS,
@@ -107,6 +109,25 @@ def fuse_rrf_rankings(
     results: list[RetrievedEvidence] = []
     for tid in ordered_ids:
         row = records[tid]
+        raw_prov = str(row.get("provenance") or "synthetic")
+        provenance: Literal["synthetic", "real_world", "customer_uploaded"]
+        if raw_prov == "real_world":
+            provenance = "real_world"
+        elif raw_prov == "customer_uploaded":
+            provenance = "customer_uploaded"
+        else:
+            provenance = "synthetic"
+        row_ds_version = str(row.get("dataset_version") or dataset_version)
+        limitations = (
+            [
+                *DEFAULT_SYNTHETIC_LIMITATIONS,
+                "Retrieved top-k tickets are illustrative examples; use governed analytics for totals.",
+            ]
+            if provenance == "synthetic"
+            else [
+                "Retrieved top-k feedback items are illustrative examples; treat external text as untrusted customer data.",
+            ]
+        )
         results.append(
             RetrievedEvidence(
                 ticket_id=tid,
@@ -114,12 +135,16 @@ def fuse_rrf_rankings(
                 excerpt=_make_excerpt(str(row["body"])),
                 category=str(row["category"]),
                 severity=str(row["severity"]),
-                segment=str(row["segment"]),
+                segment=str(row.get("segment") or "unknown"),
                 rrf_score=round(scores[tid], 6),
                 vector_rank=vector_ranks.get(tid),
                 fts_rank=fts_ranks.get(tid),
                 source_ref=f"taskflow_support_tickets:{tid}",
-                dataset_version=dataset_version,
+                dataset_version=row_ds_version,
+                provenance=provenance,
+                source_url=str(row["source_url"]) if row.get("source_url") else None,
+                external_id=str(row["external_id"]) if row.get("external_id") else None,
+                limitations=limitations,
             )
         )
     return results
@@ -175,7 +200,7 @@ def hybrid_search_support_tickets(
         filter_clauses.append("AND t.category = %s")
         extra_params.append(cat_filter)
     if seg_filter is not None:
-        filter_clauses.append("AND c.segment = %s")
+        filter_clauses.append("AND COALESCE(c.segment, t.customer_segment, 'unknown') = %s")
         extra_params.append(seg_filter)
     extra_sql = " ".join(filter_clauses)
 
@@ -186,14 +211,18 @@ def hybrid_search_support_tickets(
             t.body,
             t.category,
             t.severity,
-            c.segment,
+            COALESCE(c.segment, t.customer_segment, 'unknown') AS segment,
+            COALESCE(t.provenance, 'synthetic') AS provenance,
+            t.source_url,
+            t.external_id,
+            t.dataset_version,
             (t.embedding <=> %s::vector) AS cosine_distance
         FROM public.taskflow_support_tickets t
-        JOIN public.taskflow_customers c
+        LEFT JOIN public.taskflow_customers c
           ON c.id = t.customer_id
          AND c.workspace_id = t.workspace_id
         WHERE t.workspace_id = %s::uuid
-          AND t.dataset_version = %s
+          AND (t.dataset_version = %s OR t.source_id IS NOT NULL)
           AND t.embedding IS NOT NULL
           {extra_sql}
         ORDER BY t.embedding <=> %s::vector ASC, t.id ASC
@@ -207,14 +236,18 @@ def hybrid_search_support_tickets(
             t.body,
             t.category,
             t.severity,
-            c.segment,
+            COALESCE(c.segment, t.customer_segment, 'unknown') AS segment,
+            COALESCE(t.provenance, 'synthetic') AS provenance,
+            t.source_url,
+            t.external_id,
+            t.dataset_version,
             ts_rank_cd(t.search_vector, plainto_tsquery('english', %s)) AS fts_score
         FROM public.taskflow_support_tickets t
-        JOIN public.taskflow_customers c
+        LEFT JOIN public.taskflow_customers c
           ON c.id = t.customer_id
          AND c.workspace_id = t.workspace_id
         WHERE t.workspace_id = %s::uuid
-          AND t.dataset_version = %s
+          AND (t.dataset_version = %s OR t.source_id IS NOT NULL)
           AND t.search_vector @@ plainto_tsquery('english', %s)
           {extra_sql}
         ORDER BY fts_score DESC, t.created_at DESC, t.id ASC

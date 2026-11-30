@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.auth import WorkspaceRole
+from app.db.ingestion import DataSourceRecord, IngestionJobRecord
 from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (
     ExecutionMode,
@@ -60,6 +61,33 @@ class WorkspaceDetailResponse(WorkspaceSummary):
 
 class WorkspaceListResponse(BaseModel):
     workspaces: list[WorkspaceSummary] = Field(default_factory=list)
+
+
+class GitHubSyncRequest(BaseModel):
+    repo: str = Field(
+        min_length=3,
+        max_length=120,
+        description="Public GitHub repository in strict 'owner/repo' format.",
+    )
+    limit: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Maximum number of non-PR issues to fetch (1–50).",
+    )
+
+
+class DataSourceListResponse(BaseModel):
+    sources: list[DataSourceRecord] = Field(default_factory=list)
+
+
+class IngestionJobListResponse(BaseModel):
+    jobs: list[IngestionJobRecord] = Field(default_factory=list)
+
+
+class IngestionRunResponse(BaseModel):
+    source: DataSourceRecord
+    job: IngestionJobRecord
 
 
 class DemoSeedSummary(BaseModel):

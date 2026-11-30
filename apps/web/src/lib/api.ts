@@ -98,7 +98,9 @@ export interface RetrievedEvidence {
   fts_rank: number | null;
   source_ref: string;
   dataset_version: string;
-  provenance: "synthetic";
+  provenance: "synthetic" | "real_world" | "customer_uploaded";
+  source_url?: string | null;
+  external_id?: string | null;
   limitations: string[];
 }
 
@@ -378,4 +380,113 @@ export async function streamV0Investigation(
     processBlock(buffer);
   }
   return finalResult;
+}
+
+export type DataSourceType = "csv_upload" | "github_issues" | "synthetic_seed";
+export type DataProvenance = "synthetic" | "real_world" | "customer_uploaded";
+export type IngestionJobStatus = "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED";
+
+export interface IngestionErrorItem {
+  row_number: number | null;
+  field: string;
+  message: string;
+}
+
+export interface IngestionJobRecord {
+  id: string;
+  workspace_id: string;
+  source_id: string;
+  triggered_by: string;
+  status: IngestionJobStatus;
+  total_records: number;
+  imported_count: number;
+  duplicate_count: number;
+  rejected_count: number;
+  errors: IngestionErrorItem[];
+  started_at: string;
+  completed_at: string | null;
+}
+
+export interface DataSourceRecord {
+  id: string;
+  workspace_id: string;
+  source_type: DataSourceType;
+  name: string;
+  config: Record<string, unknown>;
+  provenance: DataProvenance;
+  status: string;
+  created_by: string;
+  created_at: string;
+  last_synced_at: string | null;
+  latest_job: IngestionJobRecord | null;
+}
+
+export interface DataSourceListResponse {
+  sources: DataSourceRecord[];
+}
+
+export interface IngestionJobListResponse {
+  jobs: IngestionJobRecord[];
+}
+
+export interface IngestionRunResponse {
+  source: DataSourceRecord;
+  job: IngestionJobRecord;
+}
+
+export async function fetchDataSources(
+  workspaceId: string,
+  accessToken: string,
+): Promise<DataSourceListResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/sources`, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+  });
+  return parseJsonOrThrow<DataSourceListResponse>(response);
+}
+
+export async function fetchIngestionJobs(
+  workspaceId: string,
+  accessToken: string,
+): Promise<IngestionJobListResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/ingestions`, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+  });
+  return parseJsonOrThrow<IngestionJobListResponse>(response);
+}
+
+export async function uploadCsvSource(
+  workspaceId: string,
+  accessToken: string,
+  sourceName: string,
+  file: File,
+): Promise<IngestionRunResponse> {
+  const formData = new FormData();
+  formData.append("source_name", sourceName);
+  formData.append("file", file);
+
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/sources/csv`, {
+    method: "POST",
+    headers: buildAuthHeaders(accessToken),
+    body: formData,
+  });
+  return parseJsonOrThrow<IngestionRunResponse>(response);
+}
+
+export async function syncGitHubSource(
+  workspaceId: string,
+  accessToken: string,
+  repo: string,
+  limit: number,
+): Promise<IngestionRunResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/sources/github`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ repo, limit }),
+    },
+  );
+  return parseJsonOrThrow<IngestionRunResponse>(response);
 }

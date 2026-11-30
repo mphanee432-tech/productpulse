@@ -7,15 +7,19 @@ import uuid
 from collections.abc import Iterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 
 from app.api.v1.schemas import (
     CreateWorkspaceRequest,
+    DataSourceListResponse,
     DemoSeedResponse,
     DemoSeedSummary,
+    GitHubSyncRequest,
     HealthResponse,
+    IngestionJobListResponse,
+    IngestionRunResponse,
     InvestigationSynthesisOutput,
     MonthlyChurnPoint,
     V0InvestigationRequest,
@@ -27,6 +31,8 @@ from app.api.v1.schemas import (
     WorkspaceSummary,
 )
 from app.core.auth import (
+    CSV_UPLOAD_ALLOWED_ROLES,
+    INTEGRATION_CONFIG_ALLOWED_ROLES,
     INVESTIGATION_ALLOWED_ROLES,
     AuthenticatedUser,
     WorkspaceAuthContext,
@@ -37,6 +43,12 @@ from app.core.auth import (
 )
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
+from app.db.ingestion import (
+    IngestionJobRecord,
+    IngestionStore,
+    PostgresIngestionStore,
+    apply_data_ingestion_migration,
+)
 from app.db.rls_poc import apply_rls_poc_migration, tenant_scoped_cursor
 from app.db.run_events import (
     PostgresRunEventStore,
@@ -79,6 +91,15 @@ from app.seed.taskflow_seed import (
     apply_taskflow_migration,
     seed_taskflow_workspace,
 )
+from app.services.ingestion_service import (
+    CsvPayloadError,
+    GitHubFetchError,
+    GitHubIssuesClient,
+    GitHubRepoValidationError,
+    HttpxGitHubIssuesClient,
+    ingest_csv_feedback,
+    ingest_github_issues,
+)
 from app.tools.contracts import ExecutionTraceSummary, LlmCallsTrace, ToolCallTrace
 from app.tools.governed_analytics import (
     DEFAULT_SYNTHETIC_LIMITATIONS,
@@ -114,6 +135,14 @@ require_workspace_member = build_workspace_auth_dependency(
 require_investigation_role = build_workspace_auth_dependency(
     db_url_dependency=get_database_url,
     allowed_roles=INVESTIGATION_ALLOWED_ROLES,
+)
+require_csv_upload_role = build_workspace_auth_dependency(
+    db_url_dependency=get_database_url,
+    allowed_roles=CSV_UPLOAD_ALLOWED_ROLES,
+)
+require_integration_config_role = build_workspace_auth_dependency(
+    db_url_dependency=get_database_url,
+    allowed_roles=INTEGRATION_CONFIG_ALLOWED_ROLES,
 )
 
 
@@ -165,6 +194,27 @@ def get_workspace_store(
 ) -> WorkspaceStore:
     """Provide the RLS-scoped PostgreSQL workspace store (overridable in unit tests)."""
     return PostgresWorkspaceStore(db_url)
+
+
+def get_ingestion_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> IngestionStore:
+    """Provide the RLS-scoped PostgreSQL ingestion store (overridable in unit tests)."""
+    return PostgresIngestionStore(db_url)
+
+
+def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
+    """Return GeminiEmbeddingAdapter if configured, else None so FTS ingestion still works."""
+    try:
+        settings = load_embedding_settings()
+        return GeminiEmbeddingAdapter(settings=settings)
+    except EmbeddingConfigError:
+        return None
+
+
+def get_github_issues_client() -> GitHubIssuesClient:
+    """Provide the bounded public GitHub REST API client (overridable in unit tests)."""
+    return HttpxGitHubIssuesClient()
 
 
 def get_langfuse_tracer() -> LangfuseTracer:
@@ -269,6 +319,117 @@ def get_workspace_detail(
     return WorkspaceDetailResponse.model_validate(record.model_dump())
 
 
+@router.get("/workspaces/{workspace_id}/sources", response_model=DataSourceListResponse)
+def list_data_sources(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+) -> DataSourceListResponse:
+    """List workspace-scoped data sources with their latest ingestion job summary."""
+    sources = ingestion_store.list_sources(workspace_id=auth_ctx.workspace_id)
+    return DataSourceListResponse(sources=sources)
+
+
+@router.get("/workspaces/{workspace_id}/ingestions", response_model=IngestionJobListResponse)
+def list_ingestion_jobs(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+    limit: int = Query(default=50, ge=1, le=100),
+) -> IngestionJobListResponse:
+    """List recent ingestion jobs for the workspace."""
+    jobs = ingestion_store.list_jobs(workspace_id=auth_ctx.workspace_id, limit=limit)
+    return IngestionJobListResponse(jobs=jobs)
+
+
+@router.get(
+    "/workspaces/{workspace_id}/ingestions/{job_id}",
+    response_model=IngestionJobRecord,
+)
+def get_ingestion_job_detail(
+    job_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+) -> IngestionJobRecord:
+    """Return a single workspace-scoped ingestion job including structured row errors."""
+    job = ingestion_store.get_job(workspace_id=auth_ctx.workspace_id, job_id=job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ingestion job not found.",
+        )
+    return job
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/csv",
+    response_model=IngestionRunResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_csv_source(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_csv_upload_role)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+    embedding_adapter: Annotated[EmbeddingAdapter | None, Depends(get_optional_embedding_adapter)],
+    file: Annotated[UploadFile, File(...)],
+    source_name: Annotated[str, Form(...)],
+) -> IngestionRunResponse:
+    """Upload a bounded UTF-8 CSV feedback file (<= 1 MB, <= 500 rows) for Hybrid RAG."""
+    raw_bytes = await file.read()
+    try:
+        source, job = ingest_csv_feedback(
+            store=ingestion_store,
+            workspace_id=auth_ctx.workspace_id,
+            triggered_by=auth_ctx.user.user_id,
+            source_name=source_name,
+            raw_bytes=raw_bytes,
+            embedding_adapter=embedding_adapter,
+        )
+    except CsvPayloadError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "INVALID_CSV",
+                "message": str(exc),
+                "errors": [{"row_number": None, "field": exc.field, "message": str(exc)}],
+            },
+        ) from exc
+    return IngestionRunResponse(source=source, job=job)
+
+
+@router.post(
+    "/workspaces/{workspace_id}/sources/github",
+    response_model=IngestionRunResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def sync_github_issues_source(
+    body: GitHubSyncRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_integration_config_role)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+    github_client: Annotated[GitHubIssuesClient, Depends(get_github_issues_client)],
+    embedding_adapter: Annotated[EmbeddingAdapter | None, Depends(get_optional_embedding_adapter)],
+) -> IngestionRunResponse:
+    """Sync bounded public GitHub repository issues (<= 50) into workspace Hybrid RAG."""
+    try:
+        source, job = ingest_github_issues(
+            store=ingestion_store,
+            github_client=github_client,
+            workspace_id=auth_ctx.workspace_id,
+            triggered_by=auth_ctx.user.user_id,
+            repo=body.repo,
+            limit=body.limit,
+            embedding_adapter=embedding_adapter,
+        )
+    except GitHubRepoValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "INVALID_GITHUB_REPO", "message": str(exc)},
+        ) from exc
+    except GitHubFetchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "GITHUB_FETCH_FAILED", "message": str(exc)},
+        ) from exc
+    return IngestionRunResponse(source=source, job=job)
+
+
 @router.post("/demo/seed", response_model=DemoSeedResponse)
 def seed_demo_workspace(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -285,6 +446,7 @@ def seed_demo_workspace(
     apply_auth_migration(db_url)
     apply_investigation_events_migration(db_url)
     apply_workspace_listing_rls_migration(db_url)
+    apply_data_ingestion_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,

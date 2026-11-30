@@ -22,6 +22,8 @@ WORKSPACE_ACCESS_DENIED_CODE = "WORKSPACE_ACCESS_DENIED"
 WorkspaceRole = Literal["admin", "pm", "analyst", "viewer"]
 ALL_WORKSPACE_ROLES: frozenset[str] = frozenset({"admin", "pm", "analyst", "viewer"})
 INVESTIGATION_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm", "analyst"})
+CSV_UPLOAD_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm", "analyst"})
+INTEGRATION_CONFIG_ALLOWED_ROLES: frozenset[str] = frozenset({"admin"})
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 AUTH_MIGRATION_PATH = REPO_ROOT / "supabase" / "migrations" / "0003_v0_workspaces_and_auth.sql"
