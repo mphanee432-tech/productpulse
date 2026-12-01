@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.agents.product_artifact import ArtifactType
 from app.core.auth import WorkspaceRole
 from app.db.analytics import (
     AnalyticsKpiSummary as AnalyticsKpiSummary,
@@ -28,6 +29,7 @@ from app.db.analytics import (
 from app.db.analytics import (
     WorkspaceAnalyticsResponse as WorkspaceAnalyticsResponse,
 )
+from app.db.artifacts import ArtifactStatus, ProductArtifactRecord
 from app.db.competitors import (
     CompetitorAnalysisRecord,
     CompetitorProfileRecord,
@@ -301,3 +303,20 @@ class EvaluationsSummaryResponse(BaseModel):
         'cd apps/api; $env:RUN_LIVE_DB_TESTS="1"; '
         ".venv\\Scripts\\pytest.exe tests/test_live_v2_fr101_benchmark.py -m live_db -v -s"
     )
+
+
+class GenerateArtifactRequest(BaseModel):
+    artifact_type: ArtifactType
+    additional_instructions: str | None = Field(default=None, max_length=1000)
+
+
+class UpdateArtifactRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=3, max_length=200)
+    content_markdown: str | None = Field(default=None, min_length=10, max_length=50000)
+    status: ArtifactStatus | None = None
+
+
+class ArtifactListResponse(BaseModel):
+    workspace_id: str
+    items: list[ProductArtifactRecord]
+    total_count: int

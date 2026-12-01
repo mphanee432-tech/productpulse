@@ -38,6 +38,7 @@ CSV_UPLOAD_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm", "analyst"})
 INTEGRATION_CONFIG_ALLOWED_ROLES: frozenset[str] = frozenset({"admin"})
 OPPORTUNITY_MUTATION_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm"})
 COMPETITOR_MUTATION_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm"})
+ARTIFACT_MUTATION_ALLOWED_ROLES: frozenset[str] = frozenset({"admin", "pm"})
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 AUTH_MIGRATION_PATH = REPO_ROOT / "supabase" / "migrations" / "0003_v0_workspaces_and_auth.sql"

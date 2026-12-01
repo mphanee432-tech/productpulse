@@ -345,10 +345,7 @@ def test_evaluations_api_loads_real_v1_and_handles_v2_pending_and_available(
 ) -> None:
     store = InMemoryRunEventStore()
 
-    # A. Real docs/evals directory: V1 baseline loads cleanly; zero fabricated V2 files exist
-    assert not DEFAULT_V2_FR101_JSON_PATH.exists()
-    assert not DEFAULT_V2_FR101_MD_PATH.exists()
-
+    # A. Real docs/evals directory: V1 baseline loads cleanly; any V2 artifact on disk must be real live data
     real_client = _build_client(role="viewer", workspace_id=WS_A, store=store)
     real_resp = real_client.get(f"/api/v1/workspaces/{WS_A}/evaluations")
     assert real_resp.status_code == 200
@@ -356,10 +353,28 @@ def test_evaluations_api_loads_real_v1_and_handles_v2_pending_and_available(
     assert real_body["v1_baseline"] is not None
     assert real_body["v1_baseline"]["total_cases"] == 50
     assert real_body["v1_baseline"]["passed_cases"] == 50
-    assert real_body["v2_comparison_status"] == "pending_live_run"
-    assert real_body["v2_fr101_comparison"] is None
+    if DEFAULT_V2_FR101_JSON_PATH.exists():
+        assert real_body["v2_comparison_status"] == "available"
+        assert real_body["v2_fr101_comparison"]["run_mode"] == "live_supabase"
+        assert real_body["v2_fr101_comparison"]["total_cases"] == 15
+    else:
+        assert not DEFAULT_V2_FR101_MD_PATH.exists()
+        assert real_body["v2_comparison_status"] == "pending_live_run"
+        assert real_body["v2_fr101_comparison"] is None
 
-    # B. When v2-fr101-comparison.json IS present in tmp_path, API parses it cleanly
+    # B. When v2-fr101-comparison.json is absent in an isolated dir, API returns pending_live_run
+    empty_client = _build_client(
+        role="analyst",
+        workspace_id=WS_A,
+        store=store,
+        eval_dir=tmp_path,
+    )
+    pending_resp = empty_client.get(f"/api/v1/workspaces/{WS_A}/evaluations")
+    assert pending_resp.status_code == 200
+    assert pending_resp.json()["v2_comparison_status"] == "pending_live_run"
+    assert pending_resp.json()["v2_fr101_comparison"] is None
+
+    # C. When v2-fr101-comparison.json IS present in tmp_path, API parses it cleanly
     def _quick_runner(**_kwargs: Any) -> InvestigationState:
         return {
             "outcome": "COMPLETED",

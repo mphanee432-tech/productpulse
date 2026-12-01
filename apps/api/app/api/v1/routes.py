@@ -15,7 +15,9 @@ from langchain_core.runnables import RunnableConfig
 
 from app.agents.market_intelligence import analyze_competitor_snapshots
 from app.agents.opportunity_discovery import discover_workspace_opportunities
+from app.agents.product_artifact import ArtifactType, generate_product_artifact
 from app.api.v1.schemas import (
+    ArtifactListResponse,
     CompetitorDetailResponse,
     CompetitorListResponse,
     CreateCompetitorRequest,
@@ -28,6 +30,7 @@ from app.api.v1.schemas import (
     EvaluationsSummaryResponse,
     FeedbackListResponse,
     FeedbackThemesResponse,
+    GenerateArtifactRequest,
     GitHubSyncRequest,
     HealthResponse,
     IngestionJobListResponse,
@@ -40,6 +43,7 @@ from app.api.v1.schemas import (
     OpportunityListResponse,
     RecordDecisionRequest,
     ScoreOpportunityRequest,
+    UpdateArtifactRequest,
     V0InvestigationRequest,
     V0InvestigationResponse,
     WorkspaceAnalyticsResponse,
@@ -50,6 +54,7 @@ from app.api.v1.schemas import (
     WorkspaceSummary,
 )
 from app.core.auth import (
+    ARTIFACT_MUTATION_ALLOWED_ROLES,
     COMPETITOR_MUTATION_ALLOWED_ROLES,
     CSV_UPLOAD_ALLOWED_ROLES,
     INTEGRATION_CONFIG_ALLOWED_ROLES,
@@ -66,6 +71,13 @@ from app.core.auth import (
 from app.core.db_config import DatabaseConfigError, load_database_settings
 from app.core.exceptions import AllProvidersFailedError, ModelAdapterError
 from app.db.analytics import AnalyticsStore, PostgresAnalyticsStore
+from app.db.artifacts import (
+    ArtifactStatus,
+    ArtifactStore,
+    PostgresArtifactStore,
+    ProductArtifactRecord,
+    apply_v3_artifacts_migration,
+)
 from app.db.competitors import (
     CompetitorProfileRecord,
     CompetitorStore,
@@ -212,6 +224,21 @@ def require_competitor_mutation_role(
     return auth_ctx
 
 
+def require_artifact_mutation_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin/pm RBAC for M09 product artifact generation, edits, and approval."""
+    if auth_ctx.role not in ARTIFACT_MUTATION_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admin or pm roles can generate, edit, or approve product artifacts.",
+            },
+        )
+    return auth_ctx
+
+
 def get_checkpoint_database_url() -> str:
     """Load validated PostgreSQL checkpointer URL from environment settings."""
     try:
@@ -295,6 +322,13 @@ def get_competitor_store(
 ) -> CompetitorStore:
     """Provide the RLS-scoped PostgreSQL competitor intelligence store (overridable in unit tests)."""
     return PostgresCompetitorStore(db_url)
+
+
+def get_artifact_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> ArtifactStore:
+    """Provide the RLS-scoped PostgreSQL product artifact store (overridable in unit tests)."""
+    return PostgresArtifactStore(db_url)
 
 
 def get_market_research_provider() -> MarketResearchProvider:
@@ -787,6 +821,7 @@ def seed_demo_workspace(
     apply_data_ingestion_migration(db_url)
     apply_v2_opportunities_migration(db_url)
     apply_v2_competitors_migration(db_url)
+    apply_v3_artifacts_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -1241,6 +1276,7 @@ def stream_v0_investigation(
                             "market_agent",
                             "single_agent_worker",
                             "synthesize_answer",
+                            "critic_agent",
                         }:
                             yield _emit(
                                 "agent_completed",
@@ -1644,3 +1680,135 @@ def get_workspace_evaluations(
         v2_comparison_status="available" if v2_data is not None else "pending_live_run",
         v2_fr101_comparison=v2_data,
     )
+
+
+# ---------------------------------------------------------------------------
+# V3-S1: Module M09 — Product Artifacts & Independent Critic Review Routes
+# ---------------------------------------------------------------------------
+@router.get(
+    "/workspaces/{workspace_id}/artifacts",
+    response_model=ArtifactListResponse,
+)
+def list_workspace_artifacts(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    artifact_store: Annotated[ArtifactStore, Depends(get_artifact_store)],
+    opportunity_id: Annotated[uuid.UUID | None, Query()] = None,
+    artifact_type: Annotated[ArtifactType | None, Query()] = None,
+    artifact_status: Annotated[ArtifactStatus | None, Query(alias="status")] = None,
+) -> ArtifactListResponse:
+    """List workspace-scoped versioned product artifacts (read-only for all active roles)."""
+    items = artifact_store.list_artifacts(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        artifact_type=artifact_type,
+        status=artifact_status,
+    )
+    return ArtifactListResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        items=items,
+        total_count=len(items),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}/artifacts",
+    response_model=ProductArtifactRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_workspace_artifact(
+    opportunity_id: uuid.UUID,
+    body: GenerateArtifactRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_artifact_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+    artifact_store: Annotated[ArtifactStore, Depends(get_artifact_store)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+) -> ProductArtifactRecord:
+    """Generate a grounded, critic-reviewed product artifact draft from an Opportunity."""
+    opp = opportunity_store.get_opportunity_detail(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+    )
+    if opp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+
+    try:
+        draft = generate_product_artifact(
+            opportunity=opp,
+            artifact_type=body.artifact_type,
+            model_adapter=model_adapter,
+            additional_instructions=body.additional_instructions,
+        )
+    except (AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during product artifact generation.",
+        ) from exc
+
+    return artifact_store.create_artifact(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        opportunity_title=opp.title,
+        created_by=auth_ctx.user.user_id,
+        draft=draft,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/artifacts/{artifact_id}",
+    response_model=ProductArtifactRecord,
+)
+def get_workspace_artifact_detail(
+    artifact_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    artifact_store: Annotated[ArtifactStore, Depends(get_artifact_store)],
+) -> ProductArtifactRecord:
+    """Return a single workspace-scoped product artifact including Critic review."""
+    record = artifact_store.get_artifact(
+        workspace_id=auth_ctx.workspace_id,
+        artifact_id=artifact_id,
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "ARTIFACT_NOT_FOUND",
+                "message": "Product artifact not found in this workspace.",
+            },
+        )
+    return record
+
+
+@router.patch(
+    "/workspaces/{workspace_id}/artifacts/{artifact_id}",
+    response_model=ProductArtifactRecord,
+)
+def update_workspace_artifact(
+    artifact_id: uuid.UUID,
+    body: UpdateArtifactRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_artifact_mutation_role)],
+    artifact_store: Annotated[ArtifactStore, Depends(get_artifact_store)],
+) -> ProductArtifactRecord:
+    """Update title/markdown or transition status (draft -> approved/archived) for admin/pm."""
+    updated = artifact_store.update_artifact(
+        workspace_id=auth_ctx.workspace_id,
+        artifact_id=artifact_id,
+        actor_user_id=auth_ctx.user.user_id,
+        title=body.title,
+        content_markdown=body.content_markdown,
+        status=body.status,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "ARTIFACT_NOT_FOUND",
+                "message": "Product artifact not found in this workspace.",
+            },
+        )
+    return updated

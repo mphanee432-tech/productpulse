@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 if TYPE_CHECKING:
     from app.db.competitors import CompetitorStore
 
+from app.agents.critic import review_draft_with_critic
 from app.integrations.embeddings.gemini_embedding import EmbeddingAdapter
 from app.orchestration.investigation_state import (
     LIST_RESET_SENTINEL,
@@ -207,6 +208,7 @@ def build_investigation_graph(
     budget: LoopBudgetConfig | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     competitor_store: CompetitorStore | None = None,
+    enable_critic: bool = False,
 ) -> Any:
     """Build and compile the POC-03 LangGraph StateGraph with runtime deps in closure.
 
@@ -866,7 +868,118 @@ def build_investigation_graph(
             "step_events": [f"validate_output:repair_retry={next_retry}:{signature}"],
         }
 
-    def route_after_validation(state: InvestigationState) -> Literal["repair", "done"]:
+    def critic_agent(state: InvestigationState) -> InvestigationState:
+        """Agent #6: Independent clean-context review after deterministic guardrails pass."""
+        merged = state.get("merged_evidence") or []
+        synthesis_raw = dict(state.get("synthesis") or {})
+        draft_text = json.dumps(synthesis_raw, indent=2)
+        review = review_draft_with_critic(
+            draft_kind="investigation",
+            draft_text=draft_text,
+            evidence_items=merged,
+            model_adapter=model_adapter,
+        )
+        next_llm_calls = int(state.get("llm_call_count", 0)) + 1
+
+        if review.verdict == "pass":
+            return {
+                "critic_review": review.model_dump(),
+                "llm_call_count": next_llm_calls,
+                "agents_executed": ["critic_agent"],
+                "llm_traces": [_extract_llm_trace(model_adapter)],
+                "should_retry_synthesis": False,
+                "status": "COMPLETED",
+                "outcome": "COMPLETED",
+                "loop_exit_reason": "passed",
+                "step_events": ["critic_agent:verdict=pass"],
+            }
+
+        # Verdict is needs_revision -> enforce HLG-03 caps before targeted synthesis retry
+        prior_dead_ends = list(state.get("dead_ends") or [])
+        prior_signatures = list(state.get("failure_signatures") or [])
+        issues = review.unsupported_claims + review.contradictions_found + review.missing_evidence
+        issue_summary = "; ".join(issues[:3]) or review.revision_instructions or "Critic flagged draft."
+        signature = f"CRITIC_NEEDS_REVISION:{issue_summary[:80]}"
+        updated_signatures = [*prior_signatures, signature]
+        dead_end_entry = f"{signature} -> {issue_summary}"
+        updated_dead_ends = (
+            [*prior_dead_ends, dead_end_entry]
+            if dead_end_entry not in prior_dead_ends
+            else prior_dead_ends
+        )
+        feedback = ValidationFeedback(
+            failed_check="CRITIC_NEEDS_REVISION",
+            expected=review.revision_instructions or "Resolve unsupported claims or contradictions.",
+            saw=issue_summary,
+            where="synthesis",
+            fence="Revise synthesis text only using existing merged_evidence; do not fabricate citations.",
+            dead_ends=updated_dead_ends,
+            failure_signature=signature,
+        )
+
+        current_retries = int(state.get("synthesis_retries", 0))
+        started_at = float(state.get("started_at_monotonic", clock_fn()))
+        elapsed_seconds = max(0.0, clock_fn() - started_at)
+        limitations = list(state.get("limitations") or MANDATORY_LIMITATIONS)
+
+        exit_reason: LoopExitReason | None = None
+        if updated_signatures.count(signature) >= 2:
+            exit_reason = "same_failure_twice"
+        elif elapsed_seconds >= active_budget.deadline_seconds:
+            exit_reason = "deadline_exceeded"
+        elif next_llm_calls >= active_budget.max_llm_calls:
+            exit_reason = "llm_call_cap_reached"
+        elif current_retries >= active_budget.max_synthesis_retries:
+            exit_reason = "retry_cap_reached"
+
+        if exit_reason is not None:
+            limitations.append(
+                f"Stopped critic-guided synthesis revision ({exit_reason}): {issue_summary}"
+            )
+            synthesis_raw["limitations"] = limitations
+            return {
+                "synthesis": synthesis_raw,
+                "critic_review": review.model_dump(),
+                "llm_call_count": next_llm_calls,
+                "agents_executed": ["critic_agent"],
+                "llm_traces": [_extract_llm_trace(model_adapter)],
+                "limitations": limitations,
+                "status": "COMPLETED_WITH_WARNINGS",
+                "outcome": "PARTIAL",
+                "loop_exit_reason": exit_reason,
+                "failure_signatures": updated_signatures,
+                "dead_ends": updated_dead_ends,
+                "last_feedback": feedback.model_dump(),
+                "should_retry_synthesis": False,
+                "step_events": [f"critic_agent:exit={exit_reason}"],
+            }
+
+        next_retry = current_retries + 1
+        return {
+            "critic_review": review.model_dump(),
+            "llm_call_count": next_llm_calls,
+            "synthesis_retries": next_retry,
+            "agents_executed": ["critic_agent"],
+            "llm_traces": [_extract_llm_trace(model_adapter)],
+            "failure_signatures": updated_signatures,
+            "dead_ends": updated_dead_ends,
+            "last_feedback": feedback.model_dump(),
+            "should_retry_synthesis": True,
+            "step_events": [f"critic_agent:repair_retry={next_retry}"],
+        }
+
+    def route_after_validation(state: InvestigationState) -> Literal["repair", "critic", "done"]:
+        if state.get("should_retry_synthesis"):
+            return "repair"
+        if (
+            enable_critic
+            and state.get("execution_mode") == "multi_agent"
+            and bool(state.get("validation_passed", False))
+        ):
+            return "critic"
+        return "done"
+
+    def route_after_critic(state: InvestigationState) -> Literal["repair", "done"]:
         return "repair" if state.get("should_retry_synthesis") else "done"
 
     builder = StateGraph(InvestigationState)
@@ -879,6 +992,7 @@ def build_investigation_graph(
     builder.add_node("merge_evidence", merge_evidence)
     builder.add_node("synthesize_answer", synthesize_answer)
     builder.add_node("validate_output", validate_output)
+    builder.add_node("critic_agent", critic_agent)
 
     builder.add_edge(START, "validate_input")
     builder.add_conditional_edges(
@@ -900,6 +1014,11 @@ def build_investigation_graph(
     builder.add_conditional_edges(
         "validate_output",
         route_after_validation,
+        {"repair": "synthesize_answer", "critic": "critic_agent", "done": END},
+    )
+    builder.add_conditional_edges(
+        "critic_agent",
+        route_after_critic,
         {"repair": "synthesize_answer", "done": END},
     )
 
@@ -921,6 +1040,7 @@ def run_v0_investigation_graph(
     budget: LoopBudgetConfig | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     competitor_store: CompetitorStore | None = None,
+    enable_critic: bool = False,
 ) -> InvestigationState:
     """Compile and execute the POC-03 multi-agent or single-agent investigation StateGraph."""
     resolved_thread_id = thread_id or f"v0-inv-{uuid.uuid4()}"
@@ -932,6 +1052,7 @@ def run_v0_investigation_graph(
         budget=budget,
         clock_fn=clock_fn,
         competitor_store=competitor_store,
+        enable_critic=enable_critic,
     )
     config: RunnableConfig = {"configurable": {"thread_id": resolved_thread_id}}
     initial_state: InvestigationState = {

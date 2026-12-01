@@ -214,6 +214,7 @@ class InvestigationState(TypedDict, total=False):
 
     # Final output, bounded loop state & deterministic validation
     synthesis: dict[str, Any] | None
+    critic_review: dict[str, Any] | None
     validation_passed: bool
     validation_warnings: list[str]
     limitations: list[str]

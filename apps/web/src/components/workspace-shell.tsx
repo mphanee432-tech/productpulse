@@ -161,6 +161,7 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
     { label: "Product Analytics", href: `/workspace/${workspaceId}/analytics`, icon: TrendingUp },
     { label: "Opportunity Hub", href: `/workspace/${workspaceId}/opportunities`, icon: Lightbulb },
     { label: "Roadmap", href: `/workspace/${workspaceId}/roadmap`, icon: Layers },
+    { label: "Product Artifacts", href: `/workspace/${workspaceId}/artifacts`, icon: FileText },
     { label: "Market Intelligence", href: `/workspace/${workspaceId}/competitors`, icon: Globe },
     { label: "Agent Control Center", href: `/workspace/${workspaceId}/agents`, icon: Activity },
     { label: "AI Evaluations", href: `/workspace/${workspaceId}/evaluations`, icon: ClipboardCheck },
@@ -192,7 +193,7 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
               <p className="text-sm font-semibold tracking-tight text-slate-900">
                 ProductPulse AI
               </p>
-              <p className="text-xs text-slate-500">V1 Product Intelligence</p>
+              <p className="text-xs text-slate-500">V3 Decision Platform</p>
             </div>
           </div>
 
@@ -296,28 +297,6 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
                 </Link>
               );
             })}
-
-            <div className="pt-4">
-              <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Upcoming V3
-              </p>
-              {[{ label: "Product Artifacts", icon: FileText, tag: "V3" }].map(
-                ({ label, icon: Icon, tag }) => (
-                <div
-                  key={label}
-                  aria-disabled="true"
-                  className="flex items-center justify-between rounded-lg px-3 py-2 text-sm text-slate-400"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className="h-4 w-4" />
-                    {label}
-                  </span>
-                  <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
-                    {tag}
-                  </span>
-                </div>
-              ))}
-            </div>
           </nav>
 
           <div className="border-t border-slate-200 p-4 text-xs text-slate-500">

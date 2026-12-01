@@ -1408,3 +1408,113 @@ export async function fetchWorkspaceEvaluations(
   );
   return parseJsonOrThrow<EvaluationsSummaryResponse>(response);
 }
+
+// ---------------------------------------------------------------------------
+// V3-S1: Module M09 — Product Artifacts & Independent Critic Review Types/API
+// ---------------------------------------------------------------------------
+export type ArtifactType = "prd" | "user_stories" | "experiment_plan" | "backlog_items";
+export type ArtifactStatus = "draft" | "approved" | "archived";
+
+export interface CriticReviewOutput {
+  verdict: "pass" | "needs_revision";
+  evidence_coverage: string;
+  unsupported_claims: string[];
+  contradictions_found: string[];
+  missing_evidence: string[];
+  revision_instructions: string;
+}
+
+export interface ProductArtifactRecord {
+  id: string;
+  workspace_id: string;
+  opportunity_id: string;
+  opportunity_title: string | null;
+  artifact_type: ArtifactType;
+  version: number;
+  title: string;
+  content_json: Record<string, unknown>;
+  content_markdown: string;
+  evidence_refs: string[];
+  assumptions: string[];
+  critic_review: CriticReviewOutput | null;
+  status: ArtifactStatus;
+  created_by: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactListResponse {
+  workspace_id: string;
+  items: ProductArtifactRecord[];
+  total_count: number;
+}
+
+export interface GenerateArtifactPayload {
+  artifact_type: ArtifactType;
+  additional_instructions?: string | null;
+}
+
+export interface UpdateArtifactPayload {
+  title?: string;
+  content_markdown?: string;
+  status?: ArtifactStatus;
+}
+
+export async function fetchWorkspaceArtifacts(
+  workspaceId: string,
+  accessToken: string,
+  filters?: { artifact_type?: string; status?: string },
+  signal?: AbortSignal,
+): Promise<ArtifactListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.artifact_type && filters.artifact_type !== "all") {
+    params.set("artifact_type", filters.artifact_type);
+  }
+  if (filters?.status && filters.status !== "all") {
+    params.set("status", filters.status);
+  }
+  const qs = params.toString();
+  const url = `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/artifacts${qs ? `?${qs}` : ""}`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+    signal,
+  });
+  return parseJsonOrThrow<ArtifactListResponse>(response);
+}
+
+export async function generateWorkspaceArtifactApi(
+  workspaceId: string,
+  opportunityId: string,
+  payload: GenerateArtifactPayload,
+  accessToken: string,
+): Promise<ProductArtifactRecord> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}/artifacts`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<ProductArtifactRecord>(response);
+}
+
+export async function updateWorkspaceArtifactApi(
+  workspaceId: string,
+  artifactId: string,
+  payload: UpdateArtifactPayload,
+  accessToken: string,
+): Promise<ProductArtifactRecord> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/artifacts/${artifactId}`,
+    {
+      method: "PATCH",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<ProductArtifactRecord>(response);
+}
