@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import psycopg
 from pydantic import BaseModel, Field
@@ -66,6 +67,416 @@ class InvestigationRunDetail(BaseModel):
     completed_at: str | None = None
     result_payload: dict[str, Any] | None = None
     events: list[RunEventRecord] = Field(default_factory=list)
+
+
+class ControlCenterModeBreakdown(BaseModel):
+    single_agent: int = 0
+    multi_agent: int = 0
+    other: int = 0
+
+
+class ControlCenterRunSummary(BaseModel):
+    """Sanitized run telemetry row for M11 Agent Control Center."""
+
+    id: str
+    workspace_id: str
+    query: str
+    execution_mode: str
+    status: str
+    created_at: str
+    completed_at: str | None = None
+    total_latency_ms: float | None = None
+    total_tokens: int | None = None
+    llm_calls: int = 0
+    retries: int = 0
+    loop_exit_reason: str | None = None
+    frozen_nodes_reused: list[str] = Field(default_factory=list)
+    provider: str | None = None
+    actual_model: str | None = None
+
+
+class ControlCenterOverview(BaseModel):
+    """Workspace-scoped operational telemetry overview for M11 Agent Control Center."""
+
+    workspace_id: str
+    total_runs: int = 0
+    completed_runs: int = 0
+    partial_runs: int = 0
+    failed_runs: int = 0
+    running_runs: int = 0
+    mode_breakdown: ControlCenterModeBreakdown = Field(
+        default_factory=ControlCenterModeBreakdown
+    )
+    p50_latency_ms: float | None = None
+    p95_latency_ms: float | None = None
+    total_tokens: int = 0
+    total_llm_calls: int = 0
+    total_retries: int = 0
+    repeated_failure_escalations: int = 0
+    cost_usd_total: float | None = None
+    cost_status: Literal["measured", "unavailable_free_tier", "mixed"] = "unavailable_free_tier"
+    failure_categories: dict[str, int] = Field(default_factory=dict)
+    recent_runs: list[ControlCenterRunSummary] = Field(default_factory=list)
+
+
+class SanitizedTimelineStep(BaseModel):
+    """Secret-free, prompt-free timeline step derived from `run_events`."""
+
+    sequence: int
+    stage: str
+    event_type: str
+    status: str
+    created_at: str
+    elapsed_ms: float | None = None
+    summary: str
+
+
+class GovernanceChecklist(BaseModel):
+    """Deterministic governance verification summary for an investigation run."""
+
+    workspace_access_verified: bool = True
+    citations_validated: bool = False
+    budget_respected: bool = True
+    guardrails_passed: bool = False
+    loop_exit_reason: str | None = None
+    frozen_nodes_reused: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ControlCenterRunDetail(BaseModel):
+    """Sanitized run inspector payload for M11 Agent Control Center."""
+
+    id: str
+    workspace_id: str
+    query: str
+    execution_mode: str
+    status: str
+    created_at: str
+    completed_at: str | None = None
+    total_latency_ms: float | None = None
+    total_tokens: int | None = None
+    llm_calls: int = 0
+    retries: int = 0
+    provider: str | None = None
+    actual_model: str | None = None
+    cost_status: Literal["measured", "unavailable_free_tier", "mixed"] = "unavailable_free_tier"
+    loop_exit_reason: str | None = None
+    frozen_nodes_reused: list[str] = Field(default_factory=list)
+    governance: GovernanceChecklist
+    timeline: list[SanitizedTimelineStep] = Field(default_factory=list)
+    tools_called: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _nearest_rank_percentile(values: list[float], percentile: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil((percentile / 100.0) * len(ordered)))
+    return round(ordered[min(rank - 1, len(ordered) - 1)], 2)
+
+
+def _extract_trace_metrics(raw_payload: Any) -> dict[str, Any]:
+    if not isinstance(raw_payload, dict):
+        return {}
+    trace = raw_payload.get("execution_trace")
+    if not isinstance(trace, dict):
+        return {}
+    raw_llm = trace.get("llm_calls")
+    llm: dict[str, Any] = raw_llm if isinstance(raw_llm, dict) else {}
+    raw_lat = trace.get("total_latency_ms")
+    raw_tok = llm.get("total_tokens")
+    raw_calls = llm.get("count")
+    raw_retries = trace.get("synthesis_retries")
+    if raw_retries is None:
+        raw_retries = llm.get("retries")
+    raw_cost = trace.get("cost_usd")
+    raw_tools = trace.get("tools_called")
+    safe_tools: list[dict[str, Any]] = []
+    if isinstance(raw_tools, list):
+        for tool in raw_tools:
+            if isinstance(tool, dict):
+                safe_tools.append(
+                    {
+                        "tool_name": str(tool.get("tool_name") or "unknown"),
+                        "status": str(tool.get("status") or "ok"),
+                        "latency_ms": float(tool["latency_ms"])
+                        if isinstance(tool.get("latency_ms"), (int, float))
+                        else 0.0,
+                        "error_code": str(tool["error_code"])
+                        if tool.get("error_code") is not None
+                        else None,
+                    }
+                )
+    return {
+        "total_latency_ms": float(raw_lat) if isinstance(raw_lat, (int, float)) else None,
+        "total_tokens": int(raw_tok) if isinstance(raw_tok, (int, float)) else None,
+        "llm_calls": int(raw_calls) if isinstance(raw_calls, (int, float)) else 0,
+        "retries": int(raw_retries) if isinstance(raw_retries, (int, float)) else 0,
+        "loop_exit_reason": str(trace["loop_exit_reason"])
+        if isinstance(trace.get("loop_exit_reason"), str) and trace["loop_exit_reason"].strip()
+        else None,
+        "frozen_nodes_reused": [
+            str(n) for n in (trace.get("frozen_nodes_reused") or []) if str(n).strip()
+        ],
+        "provider": str(llm["provider"]) if llm.get("provider") else None,
+        "actual_model": str(llm["actual_model"]) if llm.get("actual_model") else None,
+        "cost_usd": float(raw_cost) if isinstance(raw_cost, (int, float)) else None,
+        "tools_called": safe_tools,
+    }
+
+
+def _build_control_center_overview(
+    *,
+    workspace_id: uuid.UUID,
+    all_rows: list[dict[str, Any]],
+    status_filter: str | None = None,
+    mode_filter: str | None = None,
+    limit: int = 30,
+) -> ControlCenterOverview:
+    status_clean = status_filter.strip().upper() if status_filter and status_filter.strip() else None
+    mode_clean = mode_filter.strip().lower() if mode_filter and mode_filter.strip() else None
+
+    completed = 0
+    partial = 0
+    failed = 0
+    running = 0
+    mode_single = 0
+    mode_multi = 0
+    mode_other = 0
+    latencies: list[float] = []
+    total_tokens = 0
+    total_llm_calls = 0
+    total_retries = 0
+    escalations = 0
+    measured_costs: list[float] = []
+    unmeasured_runs = 0
+    failure_categories: dict[str, int] = {}
+    filtered_runs: list[ControlCenterRunSummary] = []
+
+    for row in all_rows:
+        st = str(row.get("status") or "RUNNING").upper()
+        if st == "COMPLETED":
+            completed += 1
+        elif st in {"PARTIAL", "COMPLETED_WITH_WARNINGS"}:
+            partial += 1
+        elif st == "FAILED":
+            failed += 1
+        else:
+            running += 1
+
+        mode = str(row.get("execution_mode") or "multi_agent").lower()
+        if mode == "single_agent":
+            mode_single += 1
+        elif mode == "multi_agent":
+            mode_multi += 1
+        else:
+            mode_other += 1
+
+        tm = _extract_trace_metrics(row.get("result_payload"))
+        lat = tm.get("total_latency_ms")
+        if isinstance(lat, float):
+            latencies.append(lat)
+        tok = tm.get("total_tokens")
+        if isinstance(tok, int):
+            total_tokens += tok
+        total_llm_calls += int(tm.get("llm_calls") or 0)
+        total_retries += int(tm.get("retries") or 0)
+        exit_reason = tm.get("loop_exit_reason")
+        if exit_reason == "same_failure_twice":
+            escalations += 1
+        if exit_reason and exit_reason != "passed":
+            failure_categories[exit_reason] = failure_categories.get(exit_reason, 0) + 1
+        elif st == "FAILED":
+            failure_categories["runtime_error"] = failure_categories.get("runtime_error", 0) + 1
+
+        cost = tm.get("cost_usd")
+        if isinstance(cost, float):
+            measured_costs.append(cost)
+        else:
+            unmeasured_runs += 1
+
+        if status_clean is not None and st != status_clean:
+            continue
+        if mode_clean is not None and mode != mode_clean:
+            continue
+        if len(filtered_runs) < limit:
+            filtered_runs.append(
+                ControlCenterRunSummary(
+                    id=str(row["id"]),
+                    workspace_id=str(row["workspace_id"]),
+                    query=str(row["query"]),
+                    execution_mode=mode,
+                    status=st,
+                    created_at=_iso_or_str(row["created_at"]),
+                    completed_at=_iso_opt(row.get("completed_at")),
+                    total_latency_ms=lat,
+                    total_tokens=tok,
+                    llm_calls=int(tm.get("llm_calls") or 0),
+                    retries=int(tm.get("retries") or 0),
+                    loop_exit_reason=exit_reason,
+                    frozen_nodes_reused=list(tm.get("frozen_nodes_reused") or []),
+                    provider=tm.get("provider"),
+                    actual_model=tm.get("actual_model"),
+                )
+            )
+
+    if measured_costs and unmeasured_runs == 0:
+        cost_status: Literal["measured", "unavailable_free_tier", "mixed"] = "measured"
+        cost_usd_total: float | None = round(sum(measured_costs), 6)
+    elif measured_costs and unmeasured_runs > 0:
+        cost_status = "mixed"
+        cost_usd_total = round(sum(measured_costs), 6)
+    else:
+        cost_status = "unavailable_free_tier"
+        cost_usd_total = None
+
+    return ControlCenterOverview(
+        workspace_id=str(workspace_id),
+        total_runs=len(all_rows),
+        completed_runs=completed,
+        partial_runs=partial,
+        failed_runs=failed,
+        running_runs=running,
+        mode_breakdown=ControlCenterModeBreakdown(
+            single_agent=mode_single,
+            multi_agent=mode_multi,
+            other=mode_other,
+        ),
+        p50_latency_ms=_nearest_rank_percentile(latencies, 50.0),
+        p95_latency_ms=_nearest_rank_percentile(latencies, 95.0),
+        total_tokens=total_tokens,
+        total_llm_calls=total_llm_calls,
+        total_retries=total_retries,
+        repeated_failure_escalations=escalations,
+        cost_usd_total=cost_usd_total,
+        cost_status=cost_status,
+        failure_categories=failure_categories,
+        recent_runs=filtered_runs,
+    )
+
+
+def _parse_iso_dt(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _sanitize_timeline_events(events: list[RunEventRecord]) -> list[SanitizedTimelineStep]:
+    """Convert raw run_events into strictly allowlisted, secret-free timeline steps."""
+    steps: list[SanitizedTimelineStep] = []
+    prev_dt: datetime | None = None
+
+    for ev in events:
+        payload = ev.event_payload if isinstance(ev.event_payload, dict) else {}
+        cur_dt = _parse_iso_dt(ev.created_at)
+        elapsed_ms: float | None = None
+        if prev_dt is not None and cur_dt is not None:
+            elapsed_ms = round(max(0.0, (cur_dt - prev_dt).total_seconds() * 1000.0), 2)
+        if cur_dt is not None:
+            prev_dt = cur_dt
+
+        if ev.event_type == "agent_completed":
+            stage = str(payload.get("agent") or "agent")
+            route = payload.get("route")
+            step_ev = payload.get("step_events")
+            detail_parts: list[str] = []
+            if isinstance(route, str) and route:
+                detail_parts.append(f"route={route}")
+            if isinstance(step_ev, list) and step_ev:
+                detail_parts.append(str(step_ev[0])[:120])
+            summary = f"Agent '{stage}' completed" + (
+                f" ({', '.join(detail_parts)})" if detail_parts else "."
+            )
+            step_status = "completed"
+        elif ev.event_type == "validation_completed":
+            stage = "validate_output"
+            passed = bool(payload.get("passed", False))
+            reason = str(payload.get("loop_exit_reason") or ("passed" if passed else "retry"))
+            retries = int(payload.get("synthesis_retries") or 0)
+            summary = f"Deterministic validation {'passed' if passed else 'flagged'} (exit={reason}, retries={retries})."
+            step_status = "passed" if passed else "warning"
+        elif ev.event_type == "investigation_started":
+            stage = "start"
+            mode = str(payload.get("execution_mode") or "multi_agent")
+            summary = f"Investigation started in {mode} mode."
+            step_status = "started"
+        elif ev.event_type == "investigation_completed":
+            stage = "complete"
+            outcome = str(payload.get("outcome") or "COMPLETED")
+            summary = f"Investigation finalized with outcome={outcome}."
+            step_status = "completed" if outcome == "COMPLETED" else "warning"
+        elif ev.event_type == "investigation_error":
+            stage = "error"
+            code = str(payload.get("code") or "INVESTIGATION_FAILED")
+            summary = f"Investigation halted with error code {code}."
+            step_status = "failed"
+        else:
+            stage = ev.event_type
+            summary = f"Recorded lifecycle event '{ev.event_type}'."
+            step_status = "info"
+
+        steps.append(
+            SanitizedTimelineStep(
+                sequence=ev.sequence,
+                stage=stage,
+                event_type=ev.event_type,
+                status=step_status,
+                created_at=ev.created_at,
+                elapsed_ms=elapsed_ms,
+                summary=summary,
+            )
+        )
+    return steps
+
+
+def _build_control_center_run_detail(detail: InvestigationRunDetail) -> ControlCenterRunDetail:
+    raw_payload = detail.result_payload if isinstance(detail.result_payload, dict) else {}
+    tm = _extract_trace_metrics(raw_payload)
+    exit_reason = tm.get("loop_exit_reason")
+    validation_passed = bool(raw_payload.get("validation_passed", False))
+    raw_warnings = raw_payload.get("validation_warnings")
+    warnings = [str(w)[:200] for w in raw_warnings] if isinstance(raw_warnings, list) else []
+    raw_syn = raw_payload.get("synthesis")
+    synthesis: dict[str, Any] = raw_syn if isinstance(raw_syn, dict) else {}
+    raw_cited = synthesis.get("cited_evidence_ids")
+    cited: list[Any] = raw_cited if isinstance(raw_cited, list) else []
+    budget_respected = exit_reason not in {"retry_cap_reached", "llm_call_cap_reached", "deadline_exceeded"}
+
+    governance = GovernanceChecklist(
+        workspace_access_verified=True,
+        citations_validated=len(cited) > 0 and validation_passed,
+        budget_respected=budget_respected,
+        guardrails_passed=validation_passed,
+        loop_exit_reason=exit_reason,
+        frozen_nodes_reused=list(tm.get("frozen_nodes_reused") or []),
+        warnings=warnings,
+    )
+
+    cost_status: Literal["measured", "unavailable_free_tier", "mixed"] = (
+        "measured" if isinstance(tm.get("cost_usd"), float) else "unavailable_free_tier"
+    )
+    return ControlCenterRunDetail(
+        id=detail.id,
+        workspace_id=detail.workspace_id,
+        query=detail.query,
+        execution_mode=detail.execution_mode,
+        status=detail.status,
+        created_at=detail.created_at,
+        completed_at=detail.completed_at,
+        total_latency_ms=tm.get("total_latency_ms"),
+        total_tokens=tm.get("total_tokens"),
+        llm_calls=int(tm.get("llm_calls") or 0),
+        retries=int(tm.get("retries") or 0),
+        provider=tm.get("provider"),
+        actual_model=tm.get("actual_model"),
+        cost_status=cost_status,
+        loop_exit_reason=exit_reason,
+        frozen_nodes_reused=list(tm.get("frozen_nodes_reused") or []),
+        governance=governance,
+        timeline=_sanitize_timeline_events(detail.events),
+        tools_called=list(tm.get("tools_called") or []),
+    )
 
 
 def _extract_summary_fields(
@@ -169,6 +580,22 @@ class RunEventStore(Protocol):
         workspace_id: uuid.UUID,
         investigation_id: uuid.UUID,
     ) -> InvestigationRunDetail | None: ...
+
+    def get_control_center_overview(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        execution_mode: str | None = None,
+        limit: int = 30,
+    ) -> ControlCenterOverview: ...
+
+    def get_control_center_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> ControlCenterRunDetail | None: ...
 
 
 def load_investigation_events_migration_sql() -> str:
@@ -460,6 +887,51 @@ class PostgresRunEventStore:
             events=events,
         )
 
+    def get_control_center_overview(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        execution_mode: str | None = None,
+        limit: int = 30,
+    ) -> ControlCenterOverview:
+        ws_str = str(workspace_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(
+                """
+                SELECT id, workspace_id, query, execution_mode, status,
+                       result_payload, created_at, completed_at
+                FROM public.investigation_runs
+                WHERE workspace_id = %s::uuid
+                ORDER BY created_at DESC, id DESC
+                LIMIT 200
+                """,
+                (ws_str,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        return _build_control_center_overview(
+            workspace_id=workspace_id,
+            all_rows=rows,
+            status_filter=status,
+            mode_filter=execution_mode,
+            limit=limit,
+        )
+
+    def get_control_center_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> ControlCenterRunDetail | None:
+        detail = self.get_run_detail(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+        )
+        if detail is None:
+            return None
+        return _build_control_center_run_detail(detail)
+
 
 class InMemoryRunEventStore:
     """In-memory tenant-scoped event store for fast offline unit tests."""
@@ -615,3 +1087,40 @@ class InMemoryRunEventStore:
             result_payload=run.get("result_payload"),
             events=list(self._events.get(key, [])),
         )
+
+    def get_control_center_overview(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        execution_mode: str | None = None,
+        limit: int = 30,
+    ) -> ControlCenterOverview:
+        ws_str = str(workspace_id)
+        rows = [
+            run
+            for (r_ws, _r_id), run in self._runs.items()
+            if r_ws == ws_str
+        ]
+        rows.sort(key=lambda r: (int(r.get("_order", 0)), str(r["created_at"])), reverse=True)
+        return _build_control_center_overview(
+            workspace_id=workspace_id,
+            all_rows=rows,
+            status_filter=status,
+            mode_filter=execution_mode,
+            limit=limit,
+        )
+
+    def get_control_center_run_detail(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> ControlCenterRunDetail | None:
+        detail = self.get_run_detail(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+        )
+        if detail is None:
+            return None
+        return _build_control_center_run_detail(detail)

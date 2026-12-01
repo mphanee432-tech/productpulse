@@ -1115,3 +1115,296 @@ export async function deleteCompetitorApi(
     await parseJsonOrThrow<unknown>(response);
   }
 }
+
+// ---------------------------------------------------------------------------
+// V2-S3: Module M11 — Agent Control Center & AI Evaluations Types & API
+// ---------------------------------------------------------------------------
+export interface ControlCenterModeBreakdown {
+  single_agent: number;
+  multi_agent: number;
+  other: number;
+}
+
+export interface ControlCenterRunSummary {
+  id: string;
+  workspace_id: string;
+  query: string;
+  execution_mode: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  total_latency_ms: number | null;
+  total_tokens: number | null;
+  llm_calls: number;
+  retries: number;
+  loop_exit_reason: string | null;
+  frozen_nodes_reused: string[];
+  provider: string | null;
+  actual_model: string | null;
+}
+
+export interface ControlCenterOverview {
+  workspace_id: string;
+  total_runs: number;
+  completed_runs: number;
+  partial_runs: number;
+  failed_runs: number;
+  running_runs: number;
+  mode_breakdown: ControlCenterModeBreakdown;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  total_tokens: number;
+  total_llm_calls: number;
+  total_retries: number;
+  repeated_failure_escalations: number;
+  cost_usd_total: number | null;
+  cost_status: "measured" | "unavailable_free_tier" | "mixed";
+  failure_categories: Record<string, number>;
+  recent_runs: ControlCenterRunSummary[];
+}
+
+export interface SanitizedTimelineStep {
+  sequence: number;
+  stage: string;
+  event_type: string;
+  status: string;
+  created_at: string;
+  elapsed_ms: number | null;
+  summary: string;
+}
+
+export interface GovernanceChecklist {
+  workspace_access_verified: boolean;
+  citations_validated: boolean;
+  budget_respected: boolean;
+  guardrails_passed: boolean;
+  loop_exit_reason: string | null;
+  frozen_nodes_reused: string[];
+  warnings: string[];
+}
+
+export interface ControlCenterToolCall {
+  tool_name: string;
+  status: string;
+  latency_ms: number;
+  error_code: string | null;
+}
+
+export interface ControlCenterRunDetail {
+  id: string;
+  workspace_id: string;
+  query: string;
+  execution_mode: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  total_latency_ms: number | null;
+  total_tokens: number | null;
+  llm_calls: number;
+  retries: number;
+  provider: string | null;
+  actual_model: string | null;
+  cost_status: "measured" | "unavailable_free_tier" | "mixed";
+  loop_exit_reason: string | null;
+  frozen_nodes_reused: string[];
+  governance: GovernanceChecklist;
+  timeline: SanitizedTimelineStep[];
+  tools_called: ControlCenterToolCall[];
+}
+
+export interface V1AcceptanceGate {
+  gate_name: string;
+  target: string;
+  actual: string;
+  passed: boolean;
+}
+
+export interface V1CategoryBreakdown {
+  category: string;
+  total: number;
+  passed: number;
+  pass_rate_pct: number;
+}
+
+export interface V1BaselineMetrics {
+  sql_accuracy_pct: number;
+  retrieval_recall_at_k_pct: number;
+  security_unauthorized_successes: number;
+  structured_output_compliance_pct: number;
+  evidence_groundedness_pct: number;
+  causal_guardrail_pass_pct: number;
+  task_success_rate_pct: number;
+  simple_query_p50_ms: number | null;
+  simple_query_p95_ms: number | null;
+  complex_query_p95_ms: number | null;
+  total_llm_calls: number;
+  total_retries: number;
+  repeated_failure_escalations: number;
+  cost_per_successful_task_usd: number | null;
+  cost_status: string;
+}
+
+export interface V1BaselineReport {
+  generated_at_utc: string;
+  run_mode: string;
+  dataset_version: string;
+  workflow_mode: string;
+  provider: string | null;
+  actual_model: string | null;
+  total_cases: number;
+  passed_cases: number;
+  metrics: V1BaselineMetrics;
+  acceptance_gates: V1AcceptanceGate[];
+  category_breakdown: V1CategoryBreakdown[];
+}
+
+export interface ArchitectureComplexityMetrics {
+  complexity: "simple" | "complex";
+  total_cases: number;
+  passed_cases: number;
+  task_success_rate_pct: number;
+  groundedness_pct: number;
+  causal_guardrail_pct: number;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  total_llm_calls: number;
+  avg_llm_calls_per_run: number;
+  total_retries: number;
+  frozen_nodes_reused_total: number;
+}
+
+export interface ArchitectureModeMetrics {
+  mode: "single_agent" | "multi_agent";
+  total_cases: number;
+  passed_cases: number;
+  task_success_rate_pct: number;
+  groundedness_pct: number;
+  causal_guardrail_pct: number;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  total_llm_calls: number;
+  avg_llm_calls_per_run: number;
+  total_retries: number;
+  repeated_failure_escalations: number;
+  frozen_nodes_reused_total: number;
+  total_tokens: number | null;
+  cost_usd_total: number | null;
+  cost_per_successful_task: number | null;
+  cost_status: "measured_usd" | "unavailable_free_tier";
+  by_complexity: ArchitectureComplexityMetrics[];
+}
+
+export interface ArchitectureComparisonDelta {
+  task_success_rate_pp: number;
+  groundedness_pp: number;
+  causal_guardrail_pp: number;
+  p50_latency_ms_delta: number | null;
+  p95_latency_ms_delta: number | null;
+  llm_call_ratio: number | null;
+  retries_delta: number;
+  repeated_failure_escalations_delta: number;
+  frozen_nodes_reused_delta: number;
+}
+
+export interface CaseModeOutcome {
+  passed: boolean;
+  latency_ms: number;
+  outcome: string;
+  loop_exit_reason: string;
+  llm_calls: number;
+  retries: number;
+  grounded: boolean;
+  causal_guardrail_passed: boolean;
+  frozen_nodes_reused: string[];
+}
+
+export interface CaseArchitectureComparison {
+  case_id: string;
+  query_complexity: "simple" | "complex";
+  query: string;
+  single_agent: CaseModeOutcome;
+  multi_agent: CaseModeOutcome;
+}
+
+export interface V2ArchitectureComparisonReport {
+  generated_at_utc: string;
+  run_mode: string;
+  dataset_version: string;
+  provider: string | null;
+  actual_model: string | null;
+  total_cases: number;
+  simple_cases: number;
+  complex_cases: number;
+  single_agent: ArchitectureModeMetrics;
+  multi_agent: ArchitectureModeMetrics;
+  delta: ArchitectureComparisonDelta;
+  routing_recommendation: string;
+  case_comparisons: CaseArchitectureComparison[];
+  limitations: string[];
+}
+
+export interface EvaluationsSummaryResponse {
+  workspace_id: string;
+  evidence_classification: string;
+  v1_baseline_status: "available" | "missing";
+  v1_baseline: V1BaselineReport | null;
+  v2_comparison_status: "available" | "pending_live_run";
+  v2_fr101_comparison: V2ArchitectureComparisonReport | null;
+  v2_run_command: string;
+}
+
+export async function fetchControlCenterOverview(
+  workspaceId: string,
+  accessToken: string,
+  filters?: { status?: string; execution_mode?: string },
+  signal?: AbortSignal,
+): Promise<ControlCenterOverview> {
+  const params = new URLSearchParams();
+  if (filters?.status && filters.status !== "all") {
+    params.set("status", filters.status);
+  }
+  if (filters?.execution_mode && filters.execution_mode !== "all") {
+    params.set("execution_mode", filters.execution_mode);
+  }
+  const qs = params.toString();
+  const url = `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/agents/overview${qs ? `?${qs}` : ""}`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: buildAuthHeaders(accessToken),
+    signal,
+  });
+  return parseJsonOrThrow<ControlCenterOverview>(response);
+}
+
+export async function fetchControlCenterRunDetail(
+  workspaceId: string,
+  investigationId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<ControlCenterRunDetail> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/agents/runs/${investigationId}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<ControlCenterRunDetail>(response);
+}
+
+export async function fetchWorkspaceEvaluations(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<EvaluationsSummaryResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/evaluations`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<EvaluationsSummaryResponse>(response);
+}

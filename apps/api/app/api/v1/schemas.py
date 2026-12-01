@@ -286,3 +286,18 @@ class CompetitorDetailResponse(BaseModel):
     profile: CompetitorProfileRecord
     snapshots: list[CompetitorSnapshotRecord] = Field(default_factory=list)
     latest_analysis: CompetitorAnalysisRecord | None = None
+
+
+class EvaluationsSummaryResponse(BaseModel):
+    """Read-only V1 Baseline & V2 FR-101 Architecture Comparison artifacts."""
+
+    workspace_id: str
+    evidence_classification: str = "Deterministic / Observable (never fabricated)"
+    v1_baseline_status: Literal["available", "missing"]
+    v1_baseline: dict[str, object] | None = None
+    v2_comparison_status: Literal["available", "pending_live_run"]
+    v2_fr101_comparison: dict[str, object] | None = None
+    v2_run_command: str = (
+        'cd apps/api; $env:RUN_LIVE_DB_TESTS="1"; '
+        ".venv\\Scripts\\pytest.exe tests/test_live_v2_fr101_benchmark.py -m live_db -v -s"
+    )

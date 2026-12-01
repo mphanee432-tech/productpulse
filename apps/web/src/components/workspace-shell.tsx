@@ -2,11 +2,13 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Check,
   CheckCircle2,
   ChevronDown,
+  ClipboardCheck,
   Database,
   FileText,
   Globe,
@@ -160,6 +162,8 @@ export function WorkspaceShell({ workspaceId, children }: WorkspaceShellProps) {
     { label: "Opportunity Hub", href: `/workspace/${workspaceId}/opportunities`, icon: Lightbulb },
     { label: "Roadmap", href: `/workspace/${workspaceId}/roadmap`, icon: Layers },
     { label: "Market Intelligence", href: `/workspace/${workspaceId}/competitors`, icon: Globe },
+    { label: "Agent Control Center", href: `/workspace/${workspaceId}/agents`, icon: Activity },
+    { label: "AI Evaluations", href: `/workspace/${workspaceId}/evaluations`, icon: ClipboardCheck },
     { label: "Data Sources", href: `/workspace/${workspaceId}/sources`, icon: Database },
     { label: "Settings", href: `/workspace/${workspaceId}/settings`, icon: Settings },
   ];

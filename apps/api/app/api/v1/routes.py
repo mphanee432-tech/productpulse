@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -23,6 +25,7 @@ from app.api.v1.schemas import (
     DemoSeedSummary,
     DiscoverOpportunitiesRequest,
     DiscoverOpportunitiesResponse,
+    EvaluationsSummaryResponse,
     FeedbackListResponse,
     FeedbackThemesResponse,
     GitHubSyncRequest,
@@ -84,6 +87,8 @@ from app.db.opportunities import (
 )
 from app.db.rls_poc import apply_rls_poc_migration, tenant_scoped_cursor
 from app.db.run_events import (
+    ControlCenterOverview,
+    ControlCenterRunDetail,
     PostgresRunEventStore,
     RunEventsSnapshot,
     RunEventStore,
@@ -295,6 +300,11 @@ def get_competitor_store(
 def get_market_research_provider() -> MarketResearchProvider:
     """Provide Firecrawl (when FIRECRAWL_API_KEY is set) or Public HTTP fallback."""
     return select_market_research_provider()
+
+
+def get_eval_artifacts_dir() -> Path:
+    """Return the canonical `docs/evals` directory (overridable in offline unit tests)."""
+    return Path(__file__).resolve().parents[5] / "docs" / "evals"
 
 
 def get_optional_embedding_adapter() -> EmbeddingAdapter | None:
@@ -1553,3 +1563,84 @@ def delete_workspace_competitor(
                 "message": "Competitor profile not found in this workspace.",
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# V2-S3: Module M11 — Agent Control Center & AI Evaluations Read APIs
+# ---------------------------------------------------------------------------
+@router.get(
+    "/workspaces/{workspace_id}/agents/overview",
+    response_model=ControlCenterOverview,
+)
+def get_agent_control_center_overview(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    run_status: Annotated[str | None, Query(alias="status")] = None,
+    execution_mode: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+) -> ControlCenterOverview:
+    """Return read-only workspace operational telemetry over investigation runs (FR-095..FR-099)."""
+    return event_store.get_control_center_overview(
+        workspace_id=auth_ctx.workspace_id,
+        status=run_status,
+        execution_mode=execution_mode,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/agents/runs/{investigation_id}",
+    response_model=ControlCenterRunDetail,
+)
+def get_agent_control_center_run_detail(
+    investigation_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+) -> ControlCenterRunDetail:
+    """Return sanitized execution timeline and deterministic governance checks for one run."""
+    detail = event_store.get_control_center_run_detail(
+        workspace_id=auth_ctx.workspace_id,
+        investigation_id=investigation_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "INVESTIGATION_NOT_FOUND",
+                "message": "Investigation run not found in this workspace.",
+            },
+        )
+    return detail
+
+
+@router.get(
+    "/workspaces/{workspace_id}/evaluations",
+    response_model=EvaluationsSummaryResponse,
+)
+def get_workspace_evaluations(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    evals_dir: Annotated[Path, Depends(get_eval_artifacts_dir)],
+) -> EvaluationsSummaryResponse:
+    """Read verified V1 baseline and optional V2 FR-101 comparison artifacts from disk."""
+    v1_path = evals_dir / "v1-baseline-results.json"
+    v2_path = evals_dir / "v2-fr101-comparison.json"
+
+    v1_data: dict[str, object] | None = None
+    if v1_path.is_file():
+        parsed_v1 = json.loads(v1_path.read_text(encoding="utf-8"))
+        if isinstance(parsed_v1, dict):
+            v1_data = parsed_v1
+
+    v2_data: dict[str, object] | None = None
+    if v2_path.is_file():
+        parsed_v2 = json.loads(v2_path.read_text(encoding="utf-8"))
+        if isinstance(parsed_v2, dict):
+            v2_data = parsed_v2
+
+    return EvaluationsSummaryResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        v1_baseline_status="available" if v1_data is not None else "missing",
+        v1_baseline=v1_data,
+        v2_comparison_status="available" if v2_data is not None else "pending_live_run",
+        v2_fr101_comparison=v2_data,
+    )
