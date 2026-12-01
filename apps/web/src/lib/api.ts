@@ -1518,3 +1518,183 @@ export async function updateWorkspaceArtifactApi(
   );
   return parseJsonOrThrow<ProductArtifactRecord>(response);
 }
+
+// ---------------------------------------------------------------------------
+// V3-S2: FR-007 Workspace AI Budgets, POC-12 HITL Approvals & FR-058 Resume
+// ---------------------------------------------------------------------------
+export interface WorkspaceBudgetRecord {
+  workspace_id: string;
+  monthly_run_limit: number;
+  monthly_token_limit: number;
+  monthly_cost_limit_usd: number;
+  per_run_token_limit: number;
+  per_run_llm_call_limit: number;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface WorkspaceUsageSummary {
+  period_month: string;
+  runs_used: number;
+  runs_reserved: number;
+  runs_remaining: number;
+  tokens_used: number;
+  tokens_reserved: number;
+  tokens_remaining: number;
+  cost_usd_used: number;
+  cost_usd_remaining: number;
+}
+
+export interface WorkspaceBudgetStatus {
+  workspace_id: string;
+  budget: WorkspaceBudgetRecord;
+  usage: WorkspaceUsageSummary;
+}
+
+export interface UpdateWorkspaceBudgetPayload {
+  monthly_run_limit?: number;
+  monthly_token_limit?: number;
+  monthly_cost_limit_usd?: number;
+  per_run_token_limit?: number;
+  per_run_llm_call_limit?: number;
+}
+
+export type GovernanceActionType =
+  | "create_github_issue_draft"
+  | "create_jira_ticket_draft"
+  | "approve_roadmap_change";
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executed"
+  | "expired"
+  | "superseded";
+
+export interface ActionApprovalRecord {
+  id: string;
+  workspace_id: string;
+  investigation_id: string | null;
+  thread_id: string;
+  action_type: GovernanceActionType;
+  action_version: number;
+  title: string;
+  payload_json: Record<string, unknown>;
+  payload_hash: string;
+  status: ApprovalStatus;
+  idempotency_key: string;
+  requested_by: string | null;
+  decided_by: string | null;
+  decision_rationale: string | null;
+  execution_result_json: Record<string, unknown> | null;
+  decided_at: string | null;
+  executed_at: string | null;
+  created_at: string;
+}
+
+export interface ApprovalListResponse {
+  workspace_id: string;
+  items: ActionApprovalRecord[];
+  total_count: number;
+}
+
+export async function fetchWorkspaceBudgetStatus(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceBudgetStatus> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/budgets`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<WorkspaceBudgetStatus>(response);
+}
+
+export async function updateWorkspaceBudgetApi(
+  workspaceId: string,
+  payload: UpdateWorkspaceBudgetPayload,
+  accessToken: string,
+): Promise<WorkspaceBudgetStatus> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/budgets`,
+    {
+      method: "PUT",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<WorkspaceBudgetStatus>(response);
+}
+
+export async function fetchWorkspaceApprovals(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<ApprovalListResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/approvals`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(accessToken),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<ApprovalListResponse>(response);
+}
+
+export async function createWorkspaceApprovalApi(
+  workspaceId: string,
+  payload: {
+    action_type: GovernanceActionType;
+    title: string;
+    payload_json: Record<string, unknown>;
+  },
+  accessToken: string,
+): Promise<ActionApprovalRecord> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/approvals`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<ActionApprovalRecord>(response);
+}
+
+export async function decideWorkspaceApprovalApi(
+  workspaceId: string,
+  approvalId: string,
+  payload: { decision: "approve" | "reject"; payload_hash: string; rationale: string },
+  accessToken: string,
+): Promise<ActionApprovalRecord> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/approvals/${approvalId}/decision`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<ActionApprovalRecord>(response);
+}
+
+export async function resumeInvestigationApi(
+  workspaceId: string,
+  investigationId: string,
+  accessToken: string,
+): Promise<V0InvestigationResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/investigations/${investigationId}/resume`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken),
+    },
+  );
+  return parseJsonOrThrow<V0InvestigationResponse>(response);
+}

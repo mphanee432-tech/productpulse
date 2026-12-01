@@ -356,11 +356,14 @@ class TestPhase3GraphOptimisation:
             syntheses=[_valid_synthesis()]
         )
         app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
-        from app.api.v1.routes import get_run_event_store
+        from app.api.v1.routes import get_governance_store, get_run_event_store
+        from app.db.governance import InMemoryGovernanceStore
         from app.db.run_events import InMemoryRunEventStore
 
         store = InMemoryRunEventStore()
+        gov_store = InMemoryGovernanceStore()
         app.dependency_overrides[get_run_event_store] = lambda: store
+        app.dependency_overrides[get_governance_store] = lambda: gov_store
         app.dependency_overrides[get_jwt_verifier] = lambda: (lambda _token: test_user)
         app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: "admin")
 

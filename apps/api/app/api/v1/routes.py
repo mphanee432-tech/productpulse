@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -17,9 +18,12 @@ from app.agents.market_intelligence import analyze_competitor_snapshots
 from app.agents.opportunity_discovery import discover_workspace_opportunities
 from app.agents.product_artifact import ArtifactType, generate_product_artifact
 from app.api.v1.schemas import (
+    ApprovalDecisionRequest,
+    ApprovalListResponse,
     ArtifactListResponse,
     CompetitorDetailResponse,
     CompetitorListResponse,
+    CreateApprovalRequest,
     CreateCompetitorRequest,
     CreateWorkspaceRequest,
     DataSourceListResponse,
@@ -44,6 +48,7 @@ from app.api.v1.schemas import (
     RecordDecisionRequest,
     ScoreOpportunityRequest,
     UpdateArtifactRequest,
+    UpdateWorkspaceBudgetRequest,
     V0InvestigationRequest,
     V0InvestigationResponse,
     WorkspaceAnalyticsResponse,
@@ -54,7 +59,9 @@ from app.api.v1.schemas import (
     WorkspaceSummary,
 )
 from app.core.auth import (
+    APPROVAL_DECISION_ALLOWED_ROLES,
     ARTIFACT_MUTATION_ALLOWED_ROLES,
+    BUDGET_ADMIN_ALLOWED_ROLES,
     COMPETITOR_MUTATION_ALLOWED_ROLES,
     CSV_UPLOAD_ALLOWED_ROLES,
     INTEGRATION_CONFIG_ALLOWED_ROLES,
@@ -85,6 +92,13 @@ from app.db.competitors import (
     apply_v2_competitors_migration,
 )
 from app.db.feedback import FeedbackStore, PostgresFeedbackStore
+from app.db.governance import (
+    ActionApprovalRecord,
+    GovernanceStore,
+    PostgresGovernanceStore,
+    WorkspaceBudgetStatus,
+    apply_v3_governance_migration,
+)
 from app.db.ingestion import (
     IngestionJobRecord,
     IngestionStore,
@@ -130,6 +144,7 @@ from app.integrations.market_research import (
     validate_public_https_url,
 )
 from app.observability.langfuse_tracer import LangfuseTracer
+from app.orchestration.approval_graph import resume_approval_graph, start_approval_graph
 from app.orchestration.checkpoint_poc import open_postgres_checkpointer
 from app.orchestration.investigation_graph import (
     StructuredModelAdapter,
@@ -148,6 +163,13 @@ from app.seed.taskflow_seed import (
     PERIOD_MONTHS,
     apply_taskflow_migration,
     seed_taskflow_workspace,
+)
+from app.services.governance import (
+    ApprovalPayloadMismatchError,
+    ApprovalStatus,
+    BudgetExceededError,
+    compute_payload_hash,
+    verify_payload_hash,
 )
 from app.services.ingestion_service import (
     CsvPayloadError,
@@ -234,6 +256,51 @@ def require_artifact_mutation_role(
             detail={
                 "code": "INSUFFICIENT_ROLE",
                 "message": "Only workspace admin or pm roles can generate, edit, or approve product artifacts.",
+            },
+        )
+    return auth_ctx
+
+
+def require_budget_admin_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin-only RBAC for FR-007 workspace AI budget configuration."""
+    if auth_ctx.role not in BUDGET_ADMIN_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admin roles can modify AI usage budgets.",
+            },
+        )
+    return auth_ctx
+
+
+def require_approval_decision_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin/pm RBAC for POC-12 governed action proposals and approval decisions."""
+    if auth_ctx.role not in APPROVAL_DECISION_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admin or pm roles can propose or decide governed actions.",
+            },
+        )
+    return auth_ctx
+
+
+def require_investigation_resume_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin/pm/analyst RBAC for FR-058 investigation resumption."""
+    if auth_ctx.role not in INVESTIGATION_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admin, pm, or analyst roles can resume investigations.",
             },
         )
     return auth_ctx
@@ -329,6 +396,20 @@ def get_artifact_store(
 ) -> ArtifactStore:
     """Provide the RLS-scoped PostgreSQL product artifact store (overridable in unit tests)."""
     return PostgresArtifactStore(db_url)
+
+
+def get_governance_store(
+    db_url: Annotated[str, Depends(get_database_url)],
+) -> GovernanceStore:
+    """Provide the RLS-scoped PostgreSQL governance store (overridable in unit tests)."""
+    return PostgresGovernanceStore(db_url)
+
+
+def get_approval_checkpointer_factory(
+    checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
+) -> Callable[[], contextlib.AbstractContextManager[Any]]:
+    """Return a context-manager factory opening the LangGraph checkpointer for HITL approvals."""
+    return lambda: open_postgres_checkpointer(checkpoint_db_url, run_setup=True)
 
 
 def get_market_research_provider() -> MarketResearchProvider:
@@ -822,6 +903,7 @@ def seed_demo_workspace(
     apply_v2_opportunities_migration(db_url)
     apply_v2_competitors_migration(db_url)
     apply_v3_artifacts_migration(db_url)
+    apply_v3_governance_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -1095,6 +1177,7 @@ def run_v0_investigation(
     model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
     event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
     tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
 ) -> V0InvestigationResponse:
     """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
@@ -1109,6 +1192,18 @@ def run_v0_investigation(
     investigation_id = uuid.uuid4()
     thread_id = f"v0-inv-{investigation_id}"
     start_time = time.perf_counter()
+
+    try:
+        ledger_id = governance_store.reserve_budget(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+            estimated_tokens=0,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
+        ) from exc
 
     event_store.create_run(
         investigation_id=investigation_id,
@@ -1134,6 +1229,7 @@ def run_v0_investigation(
                 execution_mode=body.execution_mode,
             )
     except ValueError as exc:
+        governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
         event_store.complete_run(
             investigation_id=investigation_id,
             workspace_id=workspace_id,
@@ -1142,6 +1238,7 @@ def run_v0_investigation(
         )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError) as exc:
+        governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
         event_store.complete_run(
             investigation_id=investigation_id,
             workspace_id=workspace_id,
@@ -1161,6 +1258,12 @@ def run_v0_investigation(
         workspace_id=workspace_id,
         default_execution_mode=body.execution_mode,
         total_latency_ms=total_latency_ms,
+    )
+    governance_store.reconcile_budget(
+        workspace_id=workspace_id,
+        ledger_id=ledger_id,
+        actual_tokens=int(response.execution_trace.llm_calls.total_tokens or 0),
+        actual_cost_usd=0.0,
     )
     event_store.complete_run(
         investigation_id=investigation_id,
@@ -1186,6 +1289,7 @@ def stream_v0_investigation(
     model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
     event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
     tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
 ) -> StreamingResponse:
     """Stream live V0 investigation progress via SSE and persist ordered events for replay."""
@@ -1199,6 +1303,18 @@ def stream_v0_investigation(
 
     investigation_id = uuid.uuid4()
     thread_id = f"v0-inv-{investigation_id}"
+
+    try:
+        ledger_id = governance_store.reserve_budget(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+            estimated_tokens=0,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
+        ) from exc
 
     def _event_generator() -> Iterator[str]:
         seq = 0
@@ -1314,6 +1430,12 @@ def stream_v0_investigation(
                 total_latency_ms=total_latency_ms,
             )
             result_dict = response.model_dump()
+            governance_store.reconcile_budget(
+                workspace_id=workspace_id,
+                ledger_id=ledger_id,
+                actual_tokens=int(response.execution_trace.llm_calls.total_tokens or 0),
+                actual_cost_usd=0.0,
+            )
             event_store.complete_run(
                 investigation_id=investigation_id,
                 workspace_id=workspace_id,
@@ -1335,6 +1457,7 @@ def stream_v0_investigation(
                 },
             )
         except Exception as exc:
+            governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
             error_code = (
                 "AI_PROVIDER_ERROR"
                 if isinstance(exc, (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError))
@@ -1812,3 +1935,295 @@ def update_workspace_artifact(
             },
         )
     return updated
+
+
+# ---------------------------------------------------------------------------
+# V3-S2: FR-007 Budgets, POC-12/FR-094 HITL Approvals & FR-058 Run Resumption
+# ---------------------------------------------------------------------------
+@router.get(
+    "/workspaces/{workspace_id}/budgets",
+    response_model=WorkspaceBudgetStatus,
+)
+def get_workspace_budget_status(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+) -> WorkspaceBudgetStatus:
+    """Return configured workspace AI usage limits alongside current monthly usage."""
+    return governance_store.get_budget_status(workspace_id=auth_ctx.workspace_id)
+
+
+@router.put(
+    "/workspaces/{workspace_id}/budgets",
+    response_model=WorkspaceBudgetStatus,
+)
+def update_workspace_budget(
+    body: UpdateWorkspaceBudgetRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_budget_admin_role)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+) -> WorkspaceBudgetStatus:
+    """Update workspace AI usage/spending caps (admin ONLY)."""
+    return governance_store.upsert_budget(
+        workspace_id=auth_ctx.workspace_id,
+        updated_by=auth_ctx.user.user_id,
+        monthly_run_limit=body.monthly_run_limit,
+        monthly_token_limit=body.monthly_token_limit,
+        monthly_cost_limit_usd=body.monthly_cost_limit_usd,
+        per_run_token_limit=body.per_run_token_limit,
+        per_run_llm_call_limit=body.per_run_llm_call_limit,
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/approvals",
+    response_model=ApprovalListResponse,
+)
+def list_workspace_approvals(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    approval_status: Annotated[ApprovalStatus | None, Query(alias="status")] = None,
+) -> ApprovalListResponse:
+    """List workspace-scoped governed action approvals (read-only for all active roles)."""
+    items = governance_store.list_approvals(
+        workspace_id=auth_ctx.workspace_id,
+        status=approval_status,
+    )
+    return ApprovalListResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        items=items,
+        total_count=len(items),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/approvals",
+    response_model=ActionApprovalRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+def propose_workspace_approval(
+    body: CreateApprovalRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_approval_decision_role)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    cp_factory: Annotated[
+        Callable[[], contextlib.AbstractContextManager[Any]],
+        Depends(get_approval_checkpointer_factory),
+    ],
+) -> ActionApprovalRecord:
+    """Propose a governed action, persist immutable SHA-256 payload_hash, and pause via interrupt()."""
+    inv_uuid: uuid.UUID | None = None
+    if body.investigation_id:
+        try:
+            inv_uuid = uuid.UUID(body.investigation_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="investigation_id must be a valid UUID.",
+            ) from exc
+
+    approval_id = uuid.uuid4()
+    thread_id = f"approval-{approval_id}"
+    payload_dict: dict[str, Any] = dict(body.payload_json)
+    payload_hash = compute_payload_hash(payload_dict)
+    idempotency_key = f"{auth_ctx.workspace_id}:{body.action_type}:{approval_id}"
+
+    record = governance_store.create_approval(
+        approval_id=approval_id,
+        workspace_id=auth_ctx.workspace_id,
+        investigation_id=inv_uuid,
+        thread_id=thread_id,
+        action_type=body.action_type,
+        title=body.title,
+        payload_json=payload_dict,
+        payload_hash=payload_hash,
+        idempotency_key=idempotency_key,
+        requested_by=auth_ctx.user.user_id,
+    )
+
+    with cp_factory() as checkpointer:
+        start_approval_graph(
+            checkpointer=checkpointer,
+            thread_id=thread_id,
+            approval_id=str(approval_id),
+            workspace_id=str(auth_ctx.workspace_id),
+            action_type=body.action_type,
+            title=body.title,
+            payload_json=payload_dict,
+            payload_hash=payload_hash,
+            idempotency_key=idempotency_key,
+        )
+
+    return record
+
+
+@router.post(
+    "/workspaces/{workspace_id}/approvals/{approval_id}/decision",
+    response_model=ActionApprovalRecord,
+)
+def decide_workspace_approval(
+    approval_id: uuid.UUID,
+    body: ApprovalDecisionRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_approval_decision_role)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    cp_factory: Annotated[
+        Callable[[], contextlib.AbstractContextManager[Any]],
+        Depends(get_approval_checkpointer_factory),
+    ],
+) -> ActionApprovalRecord:
+    """Verify immutable payload_hash, resume LangGraph thread via Command(resume=...), and persist."""
+    existing = governance_store.get_approval(
+        workspace_id=auth_ctx.workspace_id,
+        approval_id=approval_id,
+    )
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "APPROVAL_NOT_FOUND",
+                "message": "Action approval not found in this workspace.",
+            },
+        )
+
+    if existing.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "APPROVAL_ALREADY_DECIDED",
+                "message": f"Approval is already in terminal state '{existing.status}'.",
+            },
+        )
+
+    try:
+        verify_payload_hash(
+            expected_hash=existing.payload_hash,
+            provided_hash=body.payload_hash,
+        )
+    except ApprovalPayloadMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "APPROVAL_PAYLOAD_MISMATCH", "message": str(exc)},
+        ) from exc
+
+    with cp_factory() as checkpointer:
+        resumed_state = resume_approval_graph(
+            checkpointer=checkpointer,
+            thread_id=existing.thread_id,
+            decision=body.decision,
+            actor_user_id=str(auth_ctx.user.user_id),
+            actor_role=auth_ctx.role,
+            expected_payload_hash=body.payload_hash,
+            rationale=body.rationale,
+        )
+
+    final_status: ApprovalStatus = (
+        "executed" if resumed_state.get("status") == "executed" else "rejected"
+    )
+    updated = governance_store.record_approval_outcome(
+        workspace_id=auth_ctx.workspace_id,
+        approval_id=approval_id,
+        status=final_status,
+        decided_by=auth_ctx.user.user_id,
+        decision_rationale=body.rationale.strip() or None,
+        execution_result_json=resumed_state.get("execution_result"),
+    )
+    assert updated is not None
+    return updated
+
+
+@router.post(
+    "/workspaces/{workspace_id}/investigations/{investigation_id}/resume",
+    response_model=V0InvestigationResponse,
+)
+def resume_interrupted_investigation(
+    investigation_id: uuid.UUID,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_investigation_resume_role)],
+    db_url: Annotated[str, Depends(get_database_url)],
+    checkpoint_db_url: Annotated[str, Depends(get_checkpoint_database_url)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_model_adapter)],
+    embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
+    event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+) -> V0InvestigationResponse:
+    """Resume an INTERRUPTED or WAITING_APPROVAL investigation from persisted checkpoints (FR-058)."""
+    workspace_id = auth_ctx.workspace_id
+    detail = event_store.get_run_detail(
+        workspace_id=workspace_id,
+        investigation_id=investigation_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "INVESTIGATION_NOT_FOUND",
+                "message": "Investigation run not found in this workspace.",
+            },
+        )
+
+    cur_status = detail.status.upper()
+    if cur_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "INVESTIGATION_TERMINAL_STATE",
+                "message": f"Cannot resume investigation in terminal state '{cur_status}'.",
+            },
+        )
+
+    try:
+        ledger_id = governance_store.reserve_budget(
+            workspace_id=workspace_id,
+            investigation_id=investigation_id,
+            estimated_tokens=0,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
+        ) from exc
+
+    thread_id = f"v0-inv-{investigation_id}"
+    exec_mode: ExecutionMode = (
+        "single_agent" if detail.execution_mode == "single_agent" else "multi_agent"
+    )
+    start_time = time.perf_counter()
+
+    try:
+        with open_postgres_checkpointer(checkpoint_db_url, run_setup=True) as checkpointer:
+            final_state = run_v0_investigation_graph(
+                db_url=db_url,
+                workspace_id=workspace_id,
+                query=detail.query,
+                model_adapter=model_adapter,
+                embedding_adapter=embedding_adapter,
+                checkpointer=checkpointer,
+                thread_id=thread_id,
+                dataset_version=DEFAULT_DATASET_VERSION,
+                execution_mode=exec_mode,
+            )
+    except (EmbeddingAdapterError, AllProvidersFailedError, ModelAdapterError) as exc:
+        governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed while resuming investigation.",
+        ) from exc
+
+    total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+    response = _build_investigation_response(
+        final_state=dict(final_state),
+        thread_id=thread_id,
+        cleaned_query=detail.query,
+        workspace_id=workspace_id,
+        default_execution_mode=exec_mode,
+        total_latency_ms=total_latency_ms,
+    )
+    governance_store.reconcile_budget(
+        workspace_id=workspace_id,
+        ledger_id=ledger_id,
+        actual_tokens=int(response.execution_trace.llm_calls.total_tokens or 0),
+        actual_cost_usd=0.0,
+    )
+    event_store.complete_run(
+        investigation_id=investigation_id,
+        workspace_id=workspace_id,
+        status=response.outcome,
+        result_payload=response.model_dump(),
+    )
+    return response

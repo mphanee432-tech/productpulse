@@ -204,7 +204,11 @@ def client_with_history() -> Any:
     app.dependency_overrides[get_jwt_verifier] = lambda: _verify_jwt
     app.dependency_overrides[get_membership_lookup] = lambda: _lookup_role
     app.dependency_overrides[v1_routes.get_database_url] = lambda: "postgresql://stub/db"
+    from app.db.governance import InMemoryGovernanceStore
+
+    gov_store = InMemoryGovernanceStore()
     app.dependency_overrides[v1_routes.get_run_event_store] = lambda: store
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov_store
 
     try:
         yield TestClient(app), store, role_map

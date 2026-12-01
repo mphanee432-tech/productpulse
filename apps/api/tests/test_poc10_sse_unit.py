@@ -105,7 +105,12 @@ def _build_sse_test_client(
     )
     app.dependency_overrides[get_model_adapter] = lambda: _StubModelAdapter()
     app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+    from app.api.v1.routes import get_governance_store
+    from app.db.governance import InMemoryGovernanceStore
+
+    gov_store = InMemoryGovernanceStore()
     app.dependency_overrides[get_run_event_store] = lambda: event_store
+    app.dependency_overrides[get_governance_store] = lambda: gov_store
 
     def _verify(token: str) -> AuthenticatedUser:
         if token != valid_token:

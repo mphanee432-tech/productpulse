@@ -47,6 +47,7 @@ from app.db.feedback import (
 from app.db.feedback import (
     FeedbackThemesResponse as FeedbackThemesResponse,
 )
+from app.db.governance import ActionApprovalRecord
 from app.db.ingestion import DataSourceRecord, IngestionJobRecord
 from app.db.opportunities import (
     OpportunityDecisionChoice,
@@ -62,6 +63,7 @@ from app.orchestration.investigation_state import (
     RouteChoice,
 )
 from app.retrieval.hybrid_rag import RetrievedEvidence
+from app.services.governance import ActionType, ApprovalDecisionChoice
 from app.tools.contracts import ExecutionTraceSummary
 from app.tools.governed_analytics import EvidenceItem
 
@@ -319,4 +321,31 @@ class UpdateArtifactRequest(BaseModel):
 class ArtifactListResponse(BaseModel):
     workspace_id: str
     items: list[ProductArtifactRecord]
+    total_count: int
+
+
+class UpdateWorkspaceBudgetRequest(BaseModel):
+    monthly_run_limit: int | None = Field(default=None, ge=1, le=100_000)
+    monthly_token_limit: int | None = Field(default=None, ge=1000, le=1_000_000_000)
+    monthly_cost_limit_usd: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    per_run_token_limit: int | None = Field(default=None, ge=1000, le=10_000_000)
+    per_run_llm_call_limit: int | None = Field(default=None, ge=1, le=100)
+
+
+class CreateApprovalRequest(BaseModel):
+    action_type: ActionType
+    title: str = Field(min_length=3, max_length=200)
+    payload_json: dict[str, object]
+    investigation_id: str | None = None
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: ApprovalDecisionChoice
+    payload_hash: str = Field(min_length=16, max_length=128)
+    rationale: str = Field(default="", max_length=1000)
+
+
+class ApprovalListResponse(BaseModel):
+    workspace_id: str
+    items: list[ActionApprovalRecord]
     total_count: int

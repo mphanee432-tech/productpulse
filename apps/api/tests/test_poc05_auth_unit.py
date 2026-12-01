@@ -79,11 +79,14 @@ def _build_auth_test_client(
     )
     app.dependency_overrides[get_model_adapter] = lambda: _StubModelAdapter()
     app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
-    from app.api.v1.routes import get_run_event_store
+    from app.api.v1.routes import get_governance_store, get_run_event_store
+    from app.db.governance import InMemoryGovernanceStore
     from app.db.run_events import InMemoryRunEventStore
 
     store = InMemoryRunEventStore()
+    gov_store = InMemoryGovernanceStore()
     app.dependency_overrides[get_run_event_store] = lambda: store
+    app.dependency_overrides[get_governance_store] = lambda: gov_store
 
     def _fake_verify(token: str) -> AuthenticatedUser:
         if token not in valid_tokens:
@@ -255,6 +258,7 @@ class TestPoc05AuthMigrationAndRbac:
         monkeypatch.setattr("app.api.v1.routes.apply_v2_opportunities_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_v2_competitors_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_v3_artifacts_migration", lambda _: None)
+        monkeypatch.setattr("app.api.v1.routes.apply_v3_governance_migration", lambda _: None)
         monkeypatch.setattr(
             "app.api.v1.routes.ensure_demo_workspace_membership",
             lambda _db, *, workspace_id, user_id, role="admin": enrolled_calls.append(
