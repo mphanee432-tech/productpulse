@@ -107,6 +107,20 @@ class FeedbackRecordSeed(BaseModel):
     external_id: str | None = None
     source_url: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    embedding: list[float] | None = None
+
+
+class FeedbackAnalysisRecord(BaseModel):
+    """Workspace feedback record prepared for FR-019 clustering & FR-024 trend detection."""
+
+    id: str
+    subject: str
+    body: str
+    category: str
+    sentiment: str
+    segment: str
+    created_at: datetime
+    embedding: list[float] | None = None
 
 
 class FeedbackStore(Protocol):
@@ -130,6 +144,13 @@ class FeedbackStore(Protocol):
         *,
         workspace_id: uuid.UUID,
     ) -> FeedbackThemesResponse: ...
+
+    def list_records_for_analysis(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 300,
+    ) -> list[FeedbackAnalysisRecord]: ...
 
 
 def _make_excerpt(body: str, max_chars: int = EXCERPT_MAX_CHARS) -> str:
@@ -464,12 +485,83 @@ class PostgresFeedbackStore:
             top_feature_requests=[_row_to_feedback_item(r) for r in feature_rows],
         )
 
+    def list_records_for_analysis(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 300,
+    ) -> list[FeedbackAnalysisRecord]:
+        ws_str = str(workspace_id)
+        safe_limit = max(1, min(500, limit))
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(
+                """
+                SELECT
+                    t.id,
+                    t.subject,
+                    t.body,
+                    COALESCE(NULLIF(t.category, ''), 'general') AS category,
+                    COALESCE(NULLIF(t.sentiment, ''), 'unclassified') AS sentiment,
+                    COALESCE(NULLIF(t.customer_segment, ''), c.segment, 'unavailable') AS segment,
+                    t.created_at,
+                    CASE WHEN t.embedding IS NOT NULL THEN t.embedding::text ELSE NULL END AS embedding_text
+                FROM public.taskflow_support_tickets t
+                LEFT JOIN public.taskflow_customers c
+                  ON c.id = t.customer_id
+                 AND c.workspace_id = t.workspace_id
+                WHERE t.workspace_id = %s::uuid
+                ORDER BY t.created_at DESC, t.id ASC
+                LIMIT %s
+                """,
+                (ws_str, safe_limit),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+
+        results: list[FeedbackAnalysisRecord] = []
+        for row in rows:
+            emb = _parse_pgvector_text(row.get("embedding_text"))
+            created = row["created_at"]
+            created_dt = (
+                created
+                if isinstance(created, datetime)
+                else datetime.fromisoformat(str(created))
+            )
+            results.append(
+                FeedbackAnalysisRecord(
+                    id=str(row["id"]),
+                    subject=str(row["subject"]),
+                    body=str(row["body"]),
+                    category=str(row["category"]),
+                    sentiment=str(row["sentiment"]),
+                    segment=str(row["segment"]),
+                    created_at=created_dt,
+                    embedding=emb,
+                )
+            )
+        return results
+
+
+def _parse_pgvector_text(raw: Any) -> list[float] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return None
+    try:
+        return [float(part) for part in cleaned.split(",")]
+    except ValueError:
+        return None
+
 
 class InMemoryFeedbackStore:
     """Offline store for M03 unit testing with exact workspace isolation and SQL parity."""
 
     def __init__(self) -> None:
         self._records: dict[str, list[FeedbackRecordItem]] = defaultdict(list)
+        self._embeddings: dict[tuple[str, str], list[float]] = {}
 
     def seed_records(
         self,
@@ -479,6 +571,8 @@ class InMemoryFeedbackStore:
         ws_str = str(workspace_id)
         for s in seeds:
             tid = str(s.id)
+            if s.embedding is not None:
+                self._embeddings[(ws_str, tid)] = list(s.embedding)
             self._records[ws_str].append(
                 FeedbackRecordItem(
                     id=tid,
@@ -603,3 +697,28 @@ class InMemoryFeedbackStore:
             by_provenance=self._bucketize(items, "provenance"),
             top_feature_requests=feature_reqs[:10],
         )
+
+    def list_records_for_analysis(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 300,
+    ) -> list[FeedbackAnalysisRecord]:
+        ws_str = str(workspace_id)
+        items = list(self._records.get(ws_str, []))
+        items.sort(key=lambda it: (it.created_at, it.id), reverse=True)
+        out: list[FeedbackAnalysisRecord] = []
+        for it in items[: max(1, min(500, limit))]:
+            out.append(
+                FeedbackAnalysisRecord(
+                    id=it.id,
+                    subject=it.subject,
+                    body=it.body,
+                    category=it.category,
+                    sentiment=it.sentiment,
+                    segment=it.segment,
+                    created_at=datetime.fromisoformat(it.created_at),
+                    embedding=self._embeddings.get((ws_str, it.id)),
+                )
+            )
+        return out

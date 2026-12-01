@@ -811,6 +811,34 @@ export interface OpportunityDecisionRecord {
   decided_at: string;
 }
 
+export type ScoringFramework = "rice" | "ice" | "weighted";
+export type RoadmapQuarter = "Q1" | "Q2" | "Q3" | "Q4";
+
+export interface SolutionHypothesis {
+  id: string;
+  title: string;
+  description: string;
+  expected_benefits: string[];
+  risks: string[];
+  assumptions: string[];
+}
+
+export interface ExperimentProposal {
+  id: string;
+  solution_id: string;
+  hypothesis: string;
+  method: string;
+  success_metric: string;
+}
+
+export interface OpportunitySolutionTree {
+  desired_outcome: string;
+  opportunity_summary: string;
+  solution_hypotheses: SolutionHypothesis[];
+  proposed_experiments: ExperimentProposal[];
+  limitations: string[];
+}
+
 export interface OpportunityRecord {
   id: string;
   workspace_id: string;
@@ -831,6 +859,15 @@ export interface OpportunityRecord {
   updated_at: string;
   latest_score: OpportunityRiceScoreRecord | null;
   latest_decision: OpportunityDecisionRecord | null;
+  active_scoring_framework?: ScoringFramework;
+  ice_inputs?: Record<string, unknown> | null;
+  ice_score?: number | null;
+  weighted_inputs?: Record<string, unknown> | null;
+  weighted_score?: number | null;
+  target_quarter?: RoadmapQuarter | null;
+  strategic_theme?: string | null;
+  solution_hypotheses?: SolutionHypothesis[];
+  ost_tree?: OpportunitySolutionTree | null;
 }
 
 export interface OpportunityDetailResponse extends OpportunityRecord {
@@ -1121,6 +1158,7 @@ export async function deleteCompetitorApi(
 // ---------------------------------------------------------------------------
 export interface ControlCenterModeBreakdown {
   single_agent: number;
+  fixed_workflow?: number;
   multi_agent: number;
   other: number;
 }
@@ -1274,7 +1312,7 @@ export interface ArchitectureComplexityMetrics {
 }
 
 export interface ArchitectureModeMetrics {
-  mode: "single_agent" | "multi_agent";
+  mode: "single_agent" | "fixed_workflow" | "multi_agent";
   total_cases: number;
   passed_cases: number;
   task_success_rate_pct: number;
@@ -1343,6 +1381,76 @@ export interface V2ArchitectureComparisonReport {
   limitations: string[];
 }
 
+export interface V3ThreeWayComparisonReport {
+  generated_at_utc: string;
+  run_mode: string;
+  dataset_version: string;
+  provider: string | null;
+  actual_model: string | null;
+  total_cases: number;
+  simple_cases: number;
+  complex_cases: number;
+  single_agent: ArchitectureModeMetrics;
+  fixed_workflow: ArchitectureModeMetrics;
+  multi_agent: ArchitectureModeMetrics;
+  routing_recommendation: string;
+  limitations: string[];
+}
+
+export interface ModelEvalConfig {
+  config_id: string;
+  provider: string;
+  model_id: string;
+  temperature: number;
+  max_tokens: number | null;
+  prompt_version: string;
+}
+
+export interface ModelComparisonEntry {
+  config: ModelEvalConfig;
+  metrics: ArchitectureModeMetrics;
+}
+
+export interface V3ModelComparisonReport {
+  generated_at_utc: string;
+  run_mode: string;
+  dataset_version: string;
+  execution_mode: string;
+  total_cases: number;
+  results: ModelComparisonEntry[];
+  limitations: string[];
+}
+
+export interface DeterministicGateResult {
+  gate_name: string;
+  target: string;
+  actual: string;
+  passed: boolean;
+  evidence_type: "deterministic" | "observable" | "independent_review";
+}
+
+export interface JudgeSummary {
+  evidence_type: "independent_review";
+  cases_judged: number;
+  mean_faithfulness: number;
+  mean_answer_relevancy: number;
+  mean_evidence_coverage: number;
+  mean_uncertainty_communication: number;
+  mean_composite_score: number;
+  can_override_deterministic_gates: false;
+}
+
+export interface V3RegressionReport {
+  generated_at_utc: string;
+  run_mode: string;
+  dataset_version: string;
+  execution_mode: string;
+  overall_status: "PASS" | "REGRESSION_DETECTED";
+  deterministic_gates: DeterministicGateResult[];
+  judge_summary: JudgeSummary | null;
+  limitations: string[];
+}
+
 export interface EvaluationsSummaryResponse {
   workspace_id: string;
   evidence_classification: string;
@@ -1351,6 +1459,13 @@ export interface EvaluationsSummaryResponse {
   v2_comparison_status: "available" | "pending_live_run";
   v2_fr101_comparison: V2ArchitectureComparisonReport | null;
   v2_run_command: string;
+  v3_three_way_status: "available" | "pending_live_run";
+  v3_fr102_three_way: V3ThreeWayComparisonReport | null;
+  v3_model_comparison_status: "available" | "pending_live_run";
+  v3_fr103_model_comparison: V3ModelComparisonReport | null;
+  v3_regression_status: "available" | "pending_live_run";
+  v3_fr104_regression: V3RegressionReport | null;
+  v3_run_command: string;
 }
 
 export async function fetchControlCenterOverview(
@@ -1697,4 +1812,207 @@ export async function resumeInvestigationApi(
     },
   );
   return parseJsonOrThrow<V0InvestigationResponse>(response);
+}
+
+// ---------------------------------------------------------------------------
+// V3-S4: Semantic Clustering (FR-019), Trends (FR-024), JTBD (FR-025),
+//        OST (FR-066/FR-067), Multi-Framework Scoring (FR-073), Quarterly Roadmap (FR-074)
+// ---------------------------------------------------------------------------
+
+export interface ClusterMemberSummary {
+  id: string;
+  subject: string;
+  category: string;
+  sentiment: string;
+  segment: string;
+}
+
+export interface FeedbackClusterGroup {
+  cluster_id: string;
+  label: string;
+  top_terms: string[];
+  dominant_category: string;
+  member_count: number;
+  avg_cosine_similarity: number;
+  member_ids: string[];
+  members: ClusterMemberSummary[];
+}
+
+export interface FeedbackClustersResponse {
+  workspace_id: string;
+  method: "embedding_cosine" | "tfidf_cosine" | "empty";
+  distance_threshold: number;
+  total_records: number;
+  clustered_count: number;
+  unclustered_count: number;
+  clusters: FeedbackClusterGroup[];
+  unclustered_items: ClusterMemberSummary[];
+  limitations: string[];
+}
+
+export interface CategoryTrendDelta {
+  category: string;
+  current_count: number;
+  previous_count: number;
+  delta: number;
+  pct_change: number | null;
+  direction: "up" | "down" | "flat";
+}
+
+export interface FeedbackTrendsResponse {
+  workspace_id: string;
+  window_days: number;
+  current_window_start: string;
+  current_window_end: string;
+  previous_window_start: string;
+  previous_window_end: string;
+  current_window_count: number;
+  previous_window_count: number;
+  volume_delta: number;
+  volume_pct_change: number | null;
+  volume_direction: "up" | "down" | "flat";
+  negative_count_current: number;
+  negative_count_previous: number;
+  negative_share_current: number | null;
+  negative_share_previous: number | null;
+  negative_share_delta: number | null;
+  category_trends: CategoryTrendDelta[];
+  limitations: string[];
+}
+
+export interface JtbdInsightItem {
+  job_statement: string;
+  problem_statement: string;
+  affected_segment: string;
+  observed_evidence_refs: string[];
+  ai_interpretations: string[];
+  assumptions_and_hypotheses: string[];
+}
+
+export interface JtbdInsightsResponse {
+  workspace_id: string;
+  insights: JtbdInsightItem[];
+  limitations: string[];
+}
+
+export interface OpportunityOstResponse {
+  workspace_id: string;
+  ost: OpportunitySolutionTree;
+  opportunity: OpportunityDetailResponse;
+}
+
+export interface UpdateOpportunityScoringPayload {
+  active_scoring_framework?: ScoringFramework;
+  ice_inputs?: {
+    impact: number | null;
+    confidence: number | null;
+    ease: number | null;
+    assumptions?: string;
+  };
+  weighted_inputs?: {
+    criteria: Array<{ name: string; weight: number; score: number | null }>;
+    assumptions?: string;
+  };
+  target_quarter?: RoadmapQuarter | null;
+  clear_target_quarter?: boolean;
+  strategic_theme?: string | null;
+}
+
+export interface OpportunityScoringUpdateResponse {
+  workspace_id: string;
+  opportunity: OpportunityDetailResponse;
+}
+
+export interface QuarterlyRoadmapResponse {
+  workspace_id: string;
+  quarters: Record<RoadmapQuarter, OpportunityRecord[]>;
+  unscheduled: OpportunityRecord[];
+  total_count: number;
+}
+
+export async function fetchFeedbackClusters(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<FeedbackClustersResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/feedback/clusters`,
+    { method: "GET", headers: buildAuthHeaders(accessToken), signal },
+  );
+  return parseJsonOrThrow<FeedbackClustersResponse>(response);
+}
+
+export async function fetchFeedbackTrends(
+  workspaceId: string,
+  windowDays: number,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<FeedbackTrendsResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/feedback/trends?window_days=${windowDays}`,
+    { method: "GET", headers: buildAuthHeaders(accessToken), signal },
+  );
+  return parseJsonOrThrow<FeedbackTrendsResponse>(response);
+}
+
+export async function generateWorkspaceJtbdApi(
+  workspaceId: string,
+  focusQuery: string | undefined,
+  accessToken: string,
+): Promise<JtbdInsightsResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/feedback/jtbd`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ focus_query: focusQuery || null }),
+    },
+  );
+  return parseJsonOrThrow<JtbdInsightsResponse>(response);
+}
+
+export async function generateOpportunityOstApi(
+  workspaceId: string,
+  opportunityId: string,
+  desiredOutcomeHint: string | undefined,
+  accessToken: string,
+): Promise<OpportunityOstResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}/ost`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify({ desired_outcome_hint: desiredOutcomeHint || null }),
+    },
+  );
+  return parseJsonOrThrow<OpportunityOstResponse>(response);
+}
+
+export async function patchOpportunityScoringApi(
+  workspaceId: string,
+  opportunityId: string,
+  payload: UpdateOpportunityScoringPayload,
+  accessToken: string,
+): Promise<OpportunityScoringUpdateResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/opportunities/${opportunityId}/scoring`,
+    {
+      method: "PATCH",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<OpportunityScoringUpdateResponse>(response);
+}
+
+export async function fetchQuarterlyRoadmap(
+  workspaceId: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<QuarterlyRoadmapResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/roadmap/quarterly`,
+    { method: "GET", headers: buildAuthHeaders(accessToken), signal },
+  );
+  return parseJsonOrThrow<QuarterlyRoadmapResponse>(response);
 }

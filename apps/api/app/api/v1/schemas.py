@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.agents.jtbd import JtbdInsightOutput
+from app.agents.ost import OpportunitySolutionTreeOutput
 from app.agents.product_artifact import ArtifactType
 from app.core.auth import WorkspaceRole
 from app.db.analytics import (
@@ -63,7 +65,17 @@ from app.orchestration.investigation_state import (
     RouteChoice,
 )
 from app.retrieval.hybrid_rag import RetrievedEvidence
+from app.services.feedback_clustering import FeedbackClusteringResult
+from app.services.feedback_trends import FeedbackTrendsResult
 from app.services.governance import ActionType, ApprovalDecisionChoice
+from app.services.prioritization import (
+    IceCalculationResult,
+    IceInput,
+    RoadmapQuarter,
+    ScoringFramework,
+    WeightedCalculationResult,
+    WeightedScoreInput,
+)
 from app.tools.contracts import ExecutionTraceSummary
 from app.tools.governed_analytics import EvidenceItem
 
@@ -293,7 +305,7 @@ class CompetitorDetailResponse(BaseModel):
 
 
 class EvaluationsSummaryResponse(BaseModel):
-    """Read-only V1 Baseline & V2 FR-101 Architecture Comparison artifacts."""
+    """Read-only V1 Baseline, V2 FR-101, and V3 FR-102/103/104 evaluation artifacts."""
 
     workspace_id: str
     evidence_classification: str = "Deterministic / Observable (never fabricated)"
@@ -304,6 +316,16 @@ class EvaluationsSummaryResponse(BaseModel):
     v2_run_command: str = (
         'cd apps/api; $env:RUN_LIVE_DB_TESTS="1"; '
         ".venv\\Scripts\\pytest.exe tests/test_live_v2_fr101_benchmark.py -m live_db -v -s"
+    )
+    v3_three_way_status: Literal["available", "pending_live_run"] = "pending_live_run"
+    v3_fr102_three_way: dict[str, object] | None = None
+    v3_model_comparison_status: Literal["available", "pending_live_run"] = "pending_live_run"
+    v3_fr103_model_comparison: dict[str, object] | None = None
+    v3_regression_status: Literal["available", "pending_live_run"] = "pending_live_run"
+    v3_fr104_regression: dict[str, object] | None = None
+    v3_run_command: str = (
+        'cd apps/api; $env:RUN_LIVE_DB_TESTS="1"; '
+        ".venv\\Scripts\\pytest.exe tests/test_live_v3_comprehensive_eval.py -m live_db -v -s"
     )
 
 
@@ -348,4 +370,54 @@ class ApprovalDecisionRequest(BaseModel):
 class ApprovalListResponse(BaseModel):
     workspace_id: str
     items: list[ActionApprovalRecord]
+    total_count: int
+
+
+class FeedbackClustersResponse(FeedbackClusteringResult):
+    workspace_id: str
+
+
+class FeedbackTrendsResponse(FeedbackTrendsResult):
+    workspace_id: str
+
+
+class GenerateJtbdRequest(BaseModel):
+    focus_query: str | None = Field(default=None, max_length=300)
+    limit: int = Field(default=20, ge=1, le=40)
+
+
+class JtbdInsightsResponse(JtbdInsightOutput):
+    workspace_id: str
+
+
+class GenerateOstRequest(BaseModel):
+    desired_outcome_hint: str | None = Field(default=None, max_length=300)
+
+
+class OpportunityOstResponse(BaseModel):
+    workspace_id: str
+    ost: OpportunitySolutionTreeOutput
+    opportunity: OpportunityDetailRecord
+
+
+class UpdateOpportunityScoringRequest(BaseModel):
+    active_scoring_framework: ScoringFramework | None = None
+    ice_inputs: IceInput | None = None
+    weighted_inputs: WeightedScoreInput | None = None
+    target_quarter: RoadmapQuarter | None = None
+    clear_target_quarter: bool = False
+    strategic_theme: str | None = Field(default=None, max_length=120)
+
+
+class OpportunityScoringUpdateResponse(BaseModel):
+    workspace_id: str
+    opportunity: OpportunityDetailRecord
+    ice_result: IceCalculationResult | None = None
+    weighted_result: WeightedCalculationResult | None = None
+
+
+class QuarterlyRoadmapResponse(BaseModel):
+    workspace_id: str
+    quarters: dict[RoadmapQuarter, list[OpportunityRecord]]
+    unscheduled: list[OpportunityRecord]
     total_count: int

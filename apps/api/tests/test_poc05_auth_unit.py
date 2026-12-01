@@ -260,6 +260,9 @@ class TestPoc05AuthMigrationAndRbac:
         monkeypatch.setattr("app.api.v1.routes.apply_v3_artifacts_migration", lambda _: None)
         monkeypatch.setattr("app.api.v1.routes.apply_v3_governance_migration", lambda _: None)
         monkeypatch.setattr(
+            "app.api.v1.routes.apply_v3_discovery_roadmap_migration", lambda _: None
+        )
+        monkeypatch.setattr(
             "app.api.v1.routes.ensure_demo_workspace_membership",
             lambda _db, *, workspace_id, user_id, role="admin": enrolled_calls.append(
                 (workspace_id, user_id, role)

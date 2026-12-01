@@ -228,9 +228,9 @@ def build_investigation_graph(
             raise ValueError("top_k must be between 1 and 20.")
         started_at = state.get("started_at_monotonic")
         exec_mode: ExecutionMode = state.get("execution_mode", "multi_agent")
-        if exec_mode not in {"single_agent", "multi_agent"}:
+        if exec_mode not in {"single_agent", "fixed_workflow", "multi_agent"}:
             raise ValueError(f"Unsupported execution_mode '{exec_mode}'.")
-        return {
+        base_state: InvestigationState = {
             "query": query,
             "workspace_id": str(ws_uuid),
             "dataset_version": state.get("dataset_version") or DEFAULT_DATASET_VERSION,
@@ -245,9 +245,20 @@ def build_investigation_graph(
             "should_retry_synthesis": False,
             "step_events": [f"validate_input:ok:mode={exec_mode}"],
         }
+        if exec_mode == "fixed_workflow":
+            base_state["intent"] = "fixed_workflow_investigation"
+            base_state["route"] = "both"
+            base_state["analytics_focus"] = query
+            base_state["feedback_query"] = query
+        return base_state
 
-    def route_execution_mode(state: InvestigationState) -> Literal["single_agent", "multi_agent"]:
-        return "single_agent" if state.get("execution_mode") == "single_agent" else "multi_agent"
+    def route_execution_mode(state: InvestigationState) -> list[str]:
+        mode = state.get("execution_mode")
+        if mode == "single_agent":
+            return ["single_agent_worker"]
+        if mode == "fixed_workflow":
+            return ["analytics_agent", "feedback_agent"]
+        return ["supervisor"]
 
     def single_agent_worker(state: InvestigationState) -> InvestigationState:
         """Single-loop baseline executing the exact same governed analytics & Hybrid RAG tools."""
@@ -998,7 +1009,7 @@ def build_investigation_graph(
     builder.add_conditional_edges(
         "validate_input",
         route_execution_mode,
-        {"single_agent": "single_agent_worker", "multi_agent": "supervisor"},
+        ["single_agent_worker", "supervisor", "analytics_agent", "feedback_agent"],
     )
     builder.add_edge("single_agent_worker", "merge_evidence")
     builder.add_conditional_edges(

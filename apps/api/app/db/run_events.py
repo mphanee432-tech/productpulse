@@ -71,6 +71,7 @@ class InvestigationRunDetail(BaseModel):
 
 class ControlCenterModeBreakdown(BaseModel):
     single_agent: int = 0
+    fixed_workflow: int = 0
     multi_agent: int = 0
     other: int = 0
 
@@ -241,6 +242,7 @@ def _build_control_center_overview(
     failed = 0
     running = 0
     mode_single = 0
+    mode_fixed = 0
     mode_multi = 0
     mode_other = 0
     latencies: list[float] = []
@@ -267,6 +269,8 @@ def _build_control_center_overview(
         mode = str(row.get("execution_mode") or "multi_agent").lower()
         if mode == "single_agent":
             mode_single += 1
+        elif mode == "fixed_workflow":
+            mode_fixed += 1
         elif mode == "multi_agent":
             mode_multi += 1
         else:
@@ -339,6 +343,7 @@ def _build_control_center_overview(
         running_runs=running,
         mode_breakdown=ControlCenterModeBreakdown(
             single_agent=mode_single,
+            fixed_workflow=mode_fixed,
             multi_agent=mode_multi,
             other=mode_other,
         ),

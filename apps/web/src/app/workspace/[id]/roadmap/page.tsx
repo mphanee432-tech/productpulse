@@ -15,6 +15,7 @@ import {
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { useAuth } from "@/components/auth-provider";
+import { RoadmapV3Panels } from "@/components/roadmap-v3-panels";
 import { useWorkspace } from "@/components/workspace-shell";
 import {
   fetchOpportunityDetail,
@@ -306,6 +307,14 @@ export default function WorkspaceRoadmapPage() {
           </div>
         </section>
       )}
+
+      {/* V3-S4: Multi-Framework Scoring (ICE/Weighted) & Quarterly Roadmap Board */}
+      <RoadmapV3Panels
+        workspaceId={workspaceId}
+        accessToken={accessToken ?? ""}
+        opportunities={items}
+        canMutate={canMutate}
+      />
 
       {/* Edit RICE Assumptions Modal + Revision History */}
       {editingOpp && (

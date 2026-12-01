@@ -1,0 +1,87 @@
+{
+  "generated_at_utc": "2026-12-01T13:41:58.616103+00:00",
+  "run_mode": "live_supabase",
+  "workspace_id": "00000000-0000-4000-8000-000000000001",
+  "dataset_version": "taskflow_v1",
+  "execution_mode": "multi_agent",
+  "overall_status": "PASS",
+  "deterministic_gates": [
+    {
+      "gate_name": "Task Success vs. Baseline Threshold",
+      "target": ">= 95.0%",
+      "actual": "100.00%",
+      "passed": true,
+      "evidence_type": "deterministic"
+    },
+    {
+      "gate_name": "Evidence Groundedness (NFR-07)",
+      "target": ">= 95.0%",
+      "actual": "100.00%",
+      "passed": true,
+      "evidence_type": "deterministic"
+    },
+    {
+      "gate_name": "Causal & Provenance Guardrail Compliance",
+      "target": "== 100.0%",
+      "actual": "100.00%",
+      "passed": true,
+      "evidence_type": "deterministic"
+    }
+  ],
+  "judge_summary": {
+    "evidence_type": "independent_review",
+    "cases_judged": 5,
+    "mean_faithfulness": 0.1,
+    "mean_answer_relevancy": 0.04,
+    "mean_evidence_coverage": 0.0,
+    "mean_uncertainty_communication": 0.1,
+    "mean_composite_score": 0.06,
+    "can_override_deterministic_gates": false
+  },
+  "case_results": [
+    {
+      "case_id": "V1_E2E_S01",
+      "passed_deterministic": true,
+      "grounded": true,
+      "causal_guardrail_passed": true,
+      "latency_ms": 7459.71,
+      "judge_composite_score": 0.0
+    },
+    {
+      "case_id": "V1_E2E_S02",
+      "passed_deterministic": true,
+      "grounded": true,
+      "causal_guardrail_passed": true,
+      "latency_ms": 21470.47,
+      "judge_composite_score": 0.0
+    },
+    {
+      "case_id": "V1_E2E_S03",
+      "passed_deterministic": true,
+      "grounded": true,
+      "causal_guardrail_passed": true,
+      "latency_ms": 6598.0,
+      "judge_composite_score": 0.0
+    },
+    {
+      "case_id": "V1_E2E_S04",
+      "passed_deterministic": true,
+      "grounded": true,
+      "causal_guardrail_passed": true,
+      "latency_ms": 7032.67,
+      "judge_composite_score": 0.0
+    },
+    {
+      "case_id": "V1_E2E_S05",
+      "passed_deterministic": true,
+      "grounded": true,
+      "causal_guardrail_passed": true,
+      "latency_ms": 8546.89,
+      "judge_composite_score": 0.3
+    }
+  ],
+  "limitations": [
+    "Independent rubric judge scores are classified as `independent_review` and can never override deterministic gate failures.",
+    "Zero OPENAI_API_KEY dependency: rubric judge executes exclusively through FallbackModelAdapter."
+  ]
+}

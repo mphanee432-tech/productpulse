@@ -335,7 +335,7 @@ export default function AgentControlCenterPage() {
 
             <div className="flex items-center gap-1.5 text-xs">
               <span className="font-medium text-slate-600">Mode:</span>
-              {["all", "multi_agent", "single_agent"].map((m) => (
+              {["all", "multi_agent", "fixed_workflow", "single_agent"].map((m) => (
                 <button
                   key={m}
                   type="button"

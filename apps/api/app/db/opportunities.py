@@ -12,6 +12,7 @@ import psycopg
 from pydantic import BaseModel, Field
 
 from app.db.rls_poc import tenant_scoped_cursor
+from app.services.prioritization import RoadmapQuarter, ScoringFramework
 from app.services.rice import EstimationStatus, RiceCalculationResult
 
 OpportunityStatus = Literal["proposed", "approved", "rejected", "deferred"]
@@ -21,6 +22,9 @@ RiceScoreSource = Literal["agent_suggested", "pm_manual"]
 REPO_ROOT = Path(__file__).resolve().parents[4]
 V2_OPPORTUNITIES_MIGRATION_PATH = (
     REPO_ROOT / "supabase" / "migrations" / "0007_v2_opportunities_rice.sql"
+)
+V3_DISCOVERY_ROADMAP_MIGRATION_PATH = (
+    REPO_ROOT / "supabase" / "migrations" / "0011_v3_advanced_discovery_and_roadmapping.sql"
 )
 
 
@@ -78,6 +82,15 @@ class OpportunityRecord(BaseModel):
     updated_at: str
     latest_score: OpportunityRiceScoreRecord | None = None
     latest_decision: OpportunityDecisionRecord | None = None
+    active_scoring_framework: ScoringFramework = "rice"
+    ice_inputs: dict[str, Any] | None = None
+    ice_score: float | None = None
+    weighted_inputs: dict[str, Any] | None = None
+    weighted_score: float | None = None
+    target_quarter: RoadmapQuarter | None = None
+    strategic_theme: str | None = None
+    solution_hypotheses: list[dict[str, Any]] = Field(default_factory=list)
+    ost_tree: dict[str, Any] | None = None
 
 
 class OpportunityDetailRecord(OpportunityRecord):
@@ -149,6 +162,33 @@ class OpportunityStore(Protocol):
         rationale: str,
     ) -> OpportunityDetailRecord | None: ...
 
+    def save_ost(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        solution_hypotheses: list[dict[str, Any]],
+        ost_tree: dict[str, Any],
+    ) -> OpportunityDetailRecord | None: ...
+
+    def update_scoring_and_roadmap(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        active_scoring_framework: ScoringFramework | None = None,
+        ice_inputs: dict[str, Any] | None = None,
+        ice_score: float | None = None,
+        update_ice: bool = False,
+        weighted_inputs: dict[str, Any] | None = None,
+        weighted_score: float | None = None,
+        update_weighted: bool = False,
+        target_quarter: RoadmapQuarter | None = None,
+        update_quarter: bool = False,
+        strategic_theme: str | None = None,
+        update_theme: bool = False,
+    ) -> OpportunityDetailRecord | None: ...
+
 
 def load_v2_opportunities_migration_sql() -> str:
     """Read the idempotent V2-S1 M07/M08 SQL migration."""
@@ -158,6 +198,23 @@ def load_v2_opportunities_migration_sql() -> str:
 def apply_v2_opportunities_migration(database_url: str) -> None:
     """Apply `0007_v2_opportunities_rice.sql` using `psycopg.ClientCursor`."""
     migration_sql = load_v2_opportunities_migration_sql()
+    with psycopg.connect(
+        database_url,
+        autocommit=True,
+        cursor_factory=psycopg.ClientCursor,
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute(migration_sql)
+
+
+def load_v3_discovery_roadmap_migration_sql() -> str:
+    """Read the idempotent V3-S4 advanced discovery & roadmapping SQL migration."""
+    return V3_DISCOVERY_ROADMAP_MIGRATION_PATH.read_text(encoding="utf-8")
+
+
+def apply_v3_discovery_roadmap_migration(database_url: str) -> None:
+    """Apply `0011_v3_advanced_discovery_and_roadmapping.sql` using `psycopg.ClientCursor`."""
+    migration_sql = load_v3_discovery_roadmap_migration_sql()
     with psycopg.connect(
         database_url,
         autocommit=True,
@@ -180,6 +237,46 @@ def _parse_str_list(raw: Any) -> list[str]:
         return []
     parsed = json.loads(raw) if isinstance(raw, str) else raw
     return [str(x) for x in parsed] if isinstance(parsed, list) else []
+
+
+def _parse_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _parse_opt_dict(raw: Any) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _normalize_framework(raw: Any) -> ScoringFramework:
+    val = str(raw or "rice").strip().lower()
+    if val == "ice":
+        return "ice"
+    if val == "weighted":
+        return "weighted"
+    return "rice"
+
+
+def _normalize_quarter(raw: Any) -> RoadmapQuarter | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().upper()
+    if val == "Q1":
+        return "Q1"
+    if val == "Q2":
+        return "Q2"
+    if val == "Q3":
+        return "Q3"
+    if val == "Q4":
+        return "Q4"
+    return None
 
 
 def _row_to_score(row: dict[str, Any]) -> OpportunityRiceScoreRecord:
@@ -240,6 +337,15 @@ def _row_to_opportunity(
         updated_at=_iso(row["updated_at"]),
         latest_score=latest_score,
         latest_decision=latest_decision,
+        active_scoring_framework=_normalize_framework(row.get("active_scoring_framework")),
+        ice_inputs=_parse_opt_dict(row.get("ice_inputs")),
+        ice_score=_opt_float(row.get("ice_score")),
+        weighted_inputs=_parse_opt_dict(row.get("weighted_inputs")),
+        weighted_score=_opt_float(row.get("weighted_score")),
+        target_quarter=_normalize_quarter(row.get("target_quarter")),
+        strategic_theme=str(row["strategic_theme"]) if row.get("strategic_theme") else None,
+        solution_hypotheses=_parse_dict_list(row.get("solution_hypotheses")),
+        ost_tree=_parse_opt_dict(row.get("ost_tree")),
     )
 
 
@@ -558,6 +664,89 @@ class PostgresOpportunityStore:
             )
         return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)
 
+    def save_ost(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        solution_hypotheses: list[dict[str, Any]],
+        ost_tree: dict[str, Any],
+    ) -> OpportunityDetailRecord | None:
+        ws_str = str(workspace_id)
+        opp_str = str(opportunity_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute(
+                """
+                UPDATE public.opportunities
+                SET solution_hypotheses = %s::jsonb,
+                    ost_tree = %s::jsonb,
+                    updated_at = now()
+                WHERE id = %s::uuid AND workspace_id = %s::uuid
+                RETURNING id
+                """,
+                (json.dumps(solution_hypotheses), json.dumps(ost_tree), opp_str, ws_str),
+            )
+            if cur.fetchone() is None:
+                return None
+        return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)
+
+    def update_scoring_and_roadmap(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        active_scoring_framework: ScoringFramework | None = None,
+        ice_inputs: dict[str, Any] | None = None,
+        ice_score: float | None = None,
+        update_ice: bool = False,
+        weighted_inputs: dict[str, Any] | None = None,
+        weighted_score: float | None = None,
+        update_weighted: bool = False,
+        target_quarter: RoadmapQuarter | None = None,
+        update_quarter: bool = False,
+        strategic_theme: str | None = None,
+        update_theme: bool = False,
+    ) -> OpportunityDetailRecord | None:
+        ws_str = str(workspace_id)
+        opp_str = str(opportunity_id)
+        set_clauses: list[str] = ["updated_at = now()"]
+        params: list[Any] = []
+
+        if active_scoring_framework is not None:
+            set_clauses.append("active_scoring_framework = %s")
+            params.append(active_scoring_framework)
+        if update_ice:
+            set_clauses.append("ice_inputs = %s::jsonb")
+            params.append(json.dumps(ice_inputs) if ice_inputs is not None else None)
+            set_clauses.append("ice_score = %s")
+            params.append(ice_score)
+        if update_weighted:
+            set_clauses.append("weighted_inputs = %s::jsonb")
+            params.append(json.dumps(weighted_inputs) if weighted_inputs is not None else None)
+            set_clauses.append("weighted_score = %s")
+            params.append(weighted_score)
+        if update_quarter:
+            set_clauses.append("target_quarter = %s")
+            params.append(target_quarter)
+        if update_theme:
+            set_clauses.append("strategic_theme = %s")
+            params.append(strategic_theme.strip() if strategic_theme else None)
+
+        params.extend([opp_str, ws_str])
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute(
+                f"""
+                UPDATE public.opportunities
+                SET {", ".join(set_clauses)}
+                WHERE id = %s::uuid AND workspace_id = %s::uuid
+                RETURNING id
+                """,
+                tuple(params),
+            )
+            if cur.fetchone() is None:
+                return None
+        return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)
+
 
 class InMemoryOpportunityStore:
     """Offline store for M07/M08 unit testing with strict workspace isolation."""
@@ -731,4 +920,65 @@ class InMemoryOpportunityStore:
         )
         self._decisions.setdefault(key, []).insert(0, rec)
         self._opps[key] = opp.model_copy(update={"status": decision, "updated_at": now_iso})
+        return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)
+
+    def save_ost(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        solution_hypotheses: list[dict[str, Any]],
+        ost_tree: dict[str, Any],
+    ) -> OpportunityDetailRecord | None:
+        key = (str(workspace_id), str(opportunity_id))
+        opp = self._opps.get(key)
+        if opp is None:
+            return None
+        now_iso = datetime.now(UTC).isoformat()
+        self._opps[key] = opp.model_copy(
+            update={
+                "solution_hypotheses": list(solution_hypotheses),
+                "ost_tree": dict(ost_tree),
+                "updated_at": now_iso,
+            }
+        )
+        return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)
+
+    def update_scoring_and_roadmap(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        opportunity_id: uuid.UUID,
+        active_scoring_framework: ScoringFramework | None = None,
+        ice_inputs: dict[str, Any] | None = None,
+        ice_score: float | None = None,
+        update_ice: bool = False,
+        weighted_inputs: dict[str, Any] | None = None,
+        weighted_score: float | None = None,
+        update_weighted: bool = False,
+        target_quarter: RoadmapQuarter | None = None,
+        update_quarter: bool = False,
+        strategic_theme: str | None = None,
+        update_theme: bool = False,
+    ) -> OpportunityDetailRecord | None:
+        key = (str(workspace_id), str(opportunity_id))
+        opp = self._opps.get(key)
+        if opp is None:
+            return None
+        updates: dict[str, Any] = {"updated_at": datetime.now(UTC).isoformat()}
+        if active_scoring_framework is not None:
+            updates["active_scoring_framework"] = active_scoring_framework
+        if update_ice:
+            updates["ice_inputs"] = dict(ice_inputs) if ice_inputs is not None else None
+            updates["ice_score"] = ice_score
+        if update_weighted:
+            updates["weighted_inputs"] = (
+                dict(weighted_inputs) if weighted_inputs is not None else None
+            )
+            updates["weighted_score"] = weighted_score
+        if update_quarter:
+            updates["target_quarter"] = target_quarter
+        if update_theme:
+            updates["strategic_theme"] = strategic_theme.strip() if strategic_theme else None
+        self._opps[key] = opp.model_copy(update=updates)
         return self.get_opportunity_detail(workspace_id=workspace_id, opportunity_id=opportunity_id)

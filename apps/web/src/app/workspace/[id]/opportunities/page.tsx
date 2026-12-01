@@ -16,6 +16,7 @@ import {
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { useAuth } from "@/components/auth-provider";
+import { OpportunityOstPanel } from "@/components/opportunity-ost-panel";
 import { useWorkspace } from "@/components/workspace-shell";
 import {
   decideOpportunityApi,
@@ -326,6 +327,14 @@ export default function WorkspaceOpportunitiesPage() {
                   </h3>
                   <p className="mt-1 leading-relaxed text-slate-700">{detail.problem_statement}</p>
                 </div>
+
+                {/* V3-S4: Solution Hypotheses & Opportunity Solution Tree */}
+                <OpportunityOstPanel
+                  workspaceId={workspaceId}
+                  opportunity={detail}
+                  accessToken={accessToken ?? ""}
+                  canMutate={canMutate}
+                />
 
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">

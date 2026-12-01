@@ -65,5 +65,5 @@ class ExecutionTraceSummary(BaseModel):
         "deadline_exceeded",
     ] = "passed"
     synthesis_retries: int = Field(default=0, ge=0)
-    execution_mode: Literal["single_agent", "multi_agent"] = "multi_agent"
+    execution_mode: Literal["single_agent", "fixed_workflow", "multi_agent"] = "multi_agent"
     frozen_nodes_reused: list[str] = Field(default_factory=list)

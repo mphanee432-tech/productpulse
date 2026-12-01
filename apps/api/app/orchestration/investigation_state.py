@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, TypedDict
 from pydantic import BaseModel, Field
 
 RouteChoice = Literal["analytics_only", "feedback_only", "both", "market_only", "all"]
-ExecutionMode = Literal["single_agent", "multi_agent"]
+ExecutionMode = Literal["single_agent", "fixed_workflow", "multi_agent"]
 InvestigationOutcome = Literal["COMPLETED", "PARTIAL", "FAILED"]
 LoopExitReason = Literal[
     "passed",

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
+import { CustomerIntelligencePanels } from "@/components/customer-intelligence-panels";
 import { useWorkspace } from "@/components/workspace-shell";
 import {
   type DataProvenance,
@@ -315,6 +316,13 @@ export default function WorkspaceCustomersPage() {
               </div>
             </div>
           </div>
+
+          {/* V3-S4: Semantic Clusters, Period Trends, and JTBD Insights */}
+          <CustomerIntelligencePanels
+            workspaceId={workspaceId}
+            accessToken={accessToken ?? ""}
+            role={workspace?.role ?? "viewer"}
+          />
 
           {/* Clickable Category Pills */}
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">

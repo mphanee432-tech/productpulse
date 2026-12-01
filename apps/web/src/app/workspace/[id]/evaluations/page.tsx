@@ -64,6 +64,40 @@ export default function EvaluationsPage() {
   const data = evalQuery.data;
   const v1 = data.v1_baseline;
   const v2 = data.v2_fr101_comparison;
+  const v3ThreeWay = data.v3_fr102_three_way;
+  const v3Models = data.v3_fr103_model_comparison;
+  const v3Reg = data.v3_fr104_regression;
+
+  const v3ChartData = v3ThreeWay
+    ? [
+        {
+          metric: "Task Success (%)",
+          single_agent: v3ThreeWay.single_agent.task_success_rate_pct,
+          fixed_workflow: v3ThreeWay.fixed_workflow.task_success_rate_pct,
+          multi_agent: v3ThreeWay.multi_agent.task_success_rate_pct,
+        },
+        {
+          metric: "Groundedness (%)",
+          single_agent: v3ThreeWay.single_agent.groundedness_pct,
+          fixed_workflow: v3ThreeWay.fixed_workflow.groundedness_pct,
+          multi_agent: v3ThreeWay.multi_agent.groundedness_pct,
+        },
+        {
+          metric: "P50 Latency (s)",
+          single_agent: Number(((v3ThreeWay.single_agent.p50_latency_ms ?? 0) / 1000).toFixed(2)),
+          fixed_workflow: Number(
+            ((v3ThreeWay.fixed_workflow.p50_latency_ms ?? 0) / 1000).toFixed(2),
+          ),
+          multi_agent: Number(((v3ThreeWay.multi_agent.p50_latency_ms ?? 0) / 1000).toFixed(2)),
+        },
+        {
+          metric: "Avg LLM Calls",
+          single_agent: v3ThreeWay.single_agent.avg_llm_calls_per_run,
+          fixed_workflow: v3ThreeWay.fixed_workflow.avg_llm_calls_per_run,
+          multi_agent: v3ThreeWay.multi_agent.avg_llm_calls_per_run,
+        },
+      ]
+    : [];
 
   const v2ChartData = v2
     ? [
@@ -334,7 +368,217 @@ export default function EvaluationsPage() {
         )}
       </section>
 
-      {/* Section 3: Quality vs. Cost Trade-Off Summary (System Design Part 16.6) */}
+      {/* Section 3: V3 3-Way Architecture Comparison (FR-102) */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              V3 3-Way Architecture Comparison (FR-102)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Single-Agent vs. Fixed Workflow (no Supervisor LLM) vs. Multi-Agent on identical tools
+              and golden E2E cases.
+            </p>
+          </div>
+          <span
+            className={`rounded-full border px-3 py-1 text-xs font-semibold ${
+              data.v3_three_way_status === "available"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-amber-200 bg-amber-50 text-amber-800"
+            }`}
+          >
+            {data.v3_three_way_status === "available" ? "Live Benchmark Available" : "Pending Live Run"}
+          </span>
+        </div>
+
+        {data.v3_three_way_status === "pending_live_run" || !v3ThreeWay ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div className="space-y-2">
+                <p className="font-semibold">
+                  Live V3 FR-102 3-way comparison has not been executed yet (`pending_live_run`).
+                </p>
+                <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 font-mono text-[11px] text-slate-100">
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <code className="overflow-x-auto">{data.v3_run_command}</code>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-3 font-semibold">Metric</th>
+                    <th className="py-2 pr-3 font-semibold">single_agent</th>
+                    <th className="py-2 pr-3 font-semibold">fixed_workflow</th>
+                    <th className="py-2 font-semibold">multi_agent</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  <tr>
+                    <td className="py-2 pr-3 font-sans font-medium text-slate-900">Task Success</td>
+                    <td className="py-2 pr-3">{v3ThreeWay.single_agent.task_success_rate_pct.toFixed(1)}%</td>
+                    <td className="py-2 pr-3">{v3ThreeWay.fixed_workflow.task_success_rate_pct.toFixed(1)}%</td>
+                    <td className="py-2">{v3ThreeWay.multi_agent.task_success_rate_pct.toFixed(1)}%</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 pr-3 font-sans font-medium text-slate-900">P50 / P95 Latency</td>
+                    <td className="py-2 pr-3">
+                      {formatMs(v3ThreeWay.single_agent.p50_latency_ms)} / {formatMs(v3ThreeWay.single_agent.p95_latency_ms)}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {formatMs(v3ThreeWay.fixed_workflow.p50_latency_ms)} / {formatMs(v3ThreeWay.fixed_workflow.p95_latency_ms)}
+                    </td>
+                    <td className="py-2">
+                      {formatMs(v3ThreeWay.multi_agent.p50_latency_ms)} / {formatMs(v3ThreeWay.multi_agent.p95_latency_ms)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 pr-3 font-sans font-medium text-slate-900">Total LLM Calls</td>
+                    <td className="py-2 pr-3">{v3ThreeWay.single_agent.total_llm_calls}</td>
+                    <td className="py-2 pr-3">{v3ThreeWay.fixed_workflow.total_llm_calls}</td>
+                    <td className="py-2">{v3ThreeWay.multi_agent.total_llm_calls}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="h-64 w-full pt-2">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={v3ChartData} margin={{ top: 10, right: 20, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis dataKey="metric" tick={{ fontSize: 11 }} />
+                  <YAxis tick={{ fontSize: 11 }} />
+                  <Tooltip />
+                  <Legend wrapperStyle={{ fontSize: 12 }} />
+                  <Bar dataKey="single_agent" name="Single Agent" fill="#6366f1" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="fixed_workflow" name="Fixed Workflow" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="multi_agent" name="Multi-Agent" fill="#10b981" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="rounded-lg border border-indigo-100 bg-indigo-50/60 p-3.5 text-xs text-indigo-950">
+              <span className="font-semibold">Routing Recommendation:</span>{" "}
+              {v3ThreeWay.routing_recommendation}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Section 4: V3 Multi-Model Comparison (FR-103) & Automated Regression (FR-104) */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900">
+              V3 Multi-Model Comparison (FR-103)
+            </h2>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                data.v3_model_comparison_status === "available"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              {data.v3_model_comparison_status === "available" ? "Available" : "Pending Live Run"}
+            </span>
+          </div>
+          {!v3Models ? (
+            <p className="text-xs text-slate-500">
+              Pending live multi-model comparison (`v3-fr103-model-comparison.json`). Configure 2+
+              providers and run the opt-in V3 benchmark to populate.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-1.5 pr-2 font-semibold">Provider / Model</th>
+                    <th className="py-1.5 pr-2 font-semibold">Success</th>
+                    <th className="py-1.5 pr-2 font-semibold">P50</th>
+                    <th className="py-1.5 font-semibold">Calls</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {v3Models.results.map((entry) => (
+                    <tr key={entry.config.config_id}>
+                      <td className="py-1.5 pr-2 text-[11px]">
+                        {entry.config.provider} / {entry.config.model_id}
+                      </td>
+                      <td className="py-1.5 pr-2">{entry.metrics.task_success_rate_pct.toFixed(1)}%</td>
+                      <td className="py-1.5 pr-2">{formatMs(entry.metrics.p50_latency_ms)}</td>
+                      <td className="py-1.5">{entry.metrics.total_llm_calls}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900">
+              V3 Automated Regression &amp; Rubric Judge (FR-104)
+            </h2>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                v3Reg?.overall_status === "PASS"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : v3Reg?.overall_status === "REGRESSION_DETECTED"
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              {v3Reg ? v3Reg.overall_status : "Pending Live Run"}
+            </span>
+          </div>
+          {!v3Reg ? (
+            <p className="text-xs text-slate-500">
+              Pending live regression &amp; calibrated rubric judge run
+              (`v3-fr104-regression-report.json`). Deterministic gates always supersede independent
+              judge scores.
+            </p>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  Deterministic Gates (`deterministic`)
+                </p>
+                {v3Reg.deterministic_gates.map((g) => (
+                  <div
+                    key={g.gate_name}
+                    className="flex items-center justify-between rounded bg-slate-50 px-2.5 py-1.5"
+                  >
+                    <span className="font-medium text-slate-800">{g.gate_name}</span>
+                    <span className="font-mono">
+                      {g.actual} ({g.passed ? "PASS" : "FAIL"})
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {v3Reg.judge_summary && (
+                <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 p-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-indigo-800">
+                    Independent Rubric Judge (`independent_review` · Cannot Override Gates)
+                  </p>
+                  <p className="mt-1 font-mono text-indigo-950">
+                    Composite: {(v3Reg.judge_summary.mean_composite_score * 100).toFixed(1)}% ·
+                    Faithfulness {(v3Reg.judge_summary.mean_faithfulness * 100).toFixed(1)}% ·
+                    Coverage {(v3Reg.judge_summary.mean_evidence_coverage * 100).toFixed(1)}%
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Section 5: Quality vs. Cost Trade-Off Summary (System Design Part 16.6) */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
           <Scale className="h-4 w-4 text-indigo-600" />

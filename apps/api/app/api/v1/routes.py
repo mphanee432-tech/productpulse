@@ -14,8 +14,10 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 
+from app.agents.jtbd import generate_jtbd_insights
 from app.agents.market_intelligence import analyze_competitor_snapshots
 from app.agents.opportunity_discovery import discover_workspace_opportunities
+from app.agents.ost import generate_opportunity_solution_tree
 from app.agents.product_artifact import ArtifactType, generate_product_artifact
 from app.api.v1.schemas import (
     ApprovalDecisionRequest,
@@ -32,9 +34,13 @@ from app.api.v1.schemas import (
     DiscoverOpportunitiesRequest,
     DiscoverOpportunitiesResponse,
     EvaluationsSummaryResponse,
+    FeedbackClustersResponse,
     FeedbackListResponse,
     FeedbackThemesResponse,
+    FeedbackTrendsResponse,
     GenerateArtifactRequest,
+    GenerateJtbdRequest,
+    GenerateOstRequest,
     GitHubSyncRequest,
     HealthResponse,
     IngestionJobListResponse,
@@ -42,12 +48,17 @@ from app.api.v1.schemas import (
     InvestigationHistoryListResponse,
     InvestigationRunDetailResponse,
     InvestigationSynthesisOutput,
+    JtbdInsightsResponse,
     MonthlyChurnPoint,
     OpportunityDetailResponse,
     OpportunityListResponse,
+    OpportunityOstResponse,
+    OpportunityScoringUpdateResponse,
+    QuarterlyRoadmapResponse,
     RecordDecisionRequest,
     ScoreOpportunityRequest,
     UpdateArtifactRequest,
+    UpdateOpportunityScoringRequest,
     UpdateWorkspaceBudgetRequest,
     V0InvestigationRequest,
     V0InvestigationResponse,
@@ -106,10 +117,12 @@ from app.db.ingestion import (
     apply_data_ingestion_migration,
 )
 from app.db.opportunities import (
+    OpportunityRecord,
     OpportunityStatus,
     OpportunityStore,
     PostgresOpportunityStore,
     apply_v2_opportunities_migration,
+    apply_v3_discovery_roadmap_migration,
 )
 from app.db.rls_poc import apply_rls_poc_migration, tenant_scoped_cursor
 from app.db.run_events import (
@@ -164,6 +177,8 @@ from app.seed.taskflow_seed import (
     apply_taskflow_migration,
     seed_taskflow_workspace,
 )
+from app.services.feedback_clustering import FeedbackClusterInput, cluster_feedback_records
+from app.services.feedback_trends import FeedbackTrendInput, compute_feedback_trends
 from app.services.governance import (
     ApprovalPayloadMismatchError,
     ApprovalStatus,
@@ -179,6 +194,14 @@ from app.services.ingestion_service import (
     HttpxGitHubIssuesClient,
     ingest_csv_feedback,
     ingest_github_issues,
+)
+from app.services.prioritization import (
+    IceCalculationResult,
+    PrioritizationValidationError,
+    RoadmapQuarter,
+    WeightedCalculationResult,
+    calculate_ice,
+    calculate_weighted_score,
 )
 from app.services.rice import RiceInput, RiceValidationError, calculate_rice
 from app.tools.contracts import ExecutionTraceSummary, LlmCallsTrace, ToolCallTrace
@@ -304,6 +327,31 @@ def require_investigation_resume_role(
             },
         )
     return auth_ctx
+
+
+def require_discovery_mutation_role(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+) -> WorkspaceAuthContext:
+    """Enforce admin/pm RBAC for V3-S4 JTBD, OST, and scoring/roadmap mutations."""
+    if auth_ctx.role not in OPPORTUNITY_MUTATION_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admin or pm roles can run JTBD/OST synthesis or update prioritization and roadmap schedules.",
+            },
+        )
+    return auth_ctx
+
+
+def get_jtbd_model_adapter() -> StructuredModelAdapter:
+    """Dependency hook for FR-025 JTBD synthesis model adapter."""
+    return get_model_adapter()
+
+
+def get_ost_model_adapter() -> StructuredModelAdapter:
+    """Dependency hook for FR-066/FR-067 OST synthesis model adapter."""
+    return get_model_adapter()
 
 
 def get_checkpoint_database_url() -> str:
@@ -904,6 +952,7 @@ def seed_demo_workspace(
     apply_v2_competitors_migration(db_url)
     apply_v3_artifacts_migration(db_url)
     apply_v3_governance_migration(db_url)
+    apply_v3_discovery_roadmap_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -1780,21 +1829,20 @@ def get_workspace_evaluations(
     auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
     evals_dir: Annotated[Path, Depends(get_eval_artifacts_dir)],
 ) -> EvaluationsSummaryResponse:
-    """Read verified V1 baseline and optional V2 FR-101 comparison artifacts from disk."""
-    v1_path = evals_dir / "v1-baseline-results.json"
-    v2_path = evals_dir / "v2-fr101-comparison.json"
+    """Read verified V1, V2 FR-101, and V3 FR-102/103/104 evaluation artifacts from disk."""
 
-    v1_data: dict[str, object] | None = None
-    if v1_path.is_file():
-        parsed_v1 = json.loads(v1_path.read_text(encoding="utf-8"))
-        if isinstance(parsed_v1, dict):
-            v1_data = parsed_v1
+    def _load_json_dict(filename: str) -> dict[str, object] | None:
+        path = evals_dir / filename
+        if not path.is_file():
+            return None
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
 
-    v2_data: dict[str, object] | None = None
-    if v2_path.is_file():
-        parsed_v2 = json.loads(v2_path.read_text(encoding="utf-8"))
-        if isinstance(parsed_v2, dict):
-            v2_data = parsed_v2
+    v1_data = _load_json_dict("v1-baseline-results.json")
+    v2_data = _load_json_dict("v2-fr101-comparison.json")
+    v3_fr102 = _load_json_dict("v3-fr102-three-way-comparison.json")
+    v3_fr103 = _load_json_dict("v3-fr103-model-comparison.json")
+    v3_fr104 = _load_json_dict("v3-fr104-regression-report.json")
 
     return EvaluationsSummaryResponse(
         workspace_id=str(auth_ctx.workspace_id),
@@ -1802,6 +1850,12 @@ def get_workspace_evaluations(
         v1_baseline=v1_data,
         v2_comparison_status="available" if v2_data is not None else "pending_live_run",
         v2_fr101_comparison=v2_data,
+        v3_three_way_status="available" if v3_fr102 is not None else "pending_live_run",
+        v3_fr102_three_way=v3_fr102,
+        v3_model_comparison_status="available" if v3_fr103 is not None else "pending_live_run",
+        v3_fr103_model_comparison=v3_fr103,
+        v3_regression_status="available" if v3_fr104 is not None else "pending_live_run",
+        v3_fr104_regression=v3_fr104,
     )
 
 
@@ -2181,7 +2235,11 @@ def resume_interrupted_investigation(
 
     thread_id = f"v0-inv-{investigation_id}"
     exec_mode: ExecutionMode = (
-        "single_agent" if detail.execution_mode == "single_agent" else "multi_agent"
+        "single_agent"
+        if detail.execution_mode == "single_agent"
+        else "fixed_workflow"
+        if detail.execution_mode == "fixed_workflow"
+        else "multi_agent"
     )
     start_time = time.perf_counter()
 
@@ -2227,3 +2285,269 @@ def resume_interrupted_investigation(
         result_payload=response.model_dump(),
     )
     return response
+
+
+# ---------------------------------------------------------------------------
+# V3-S4: Semantic Clustering (FR-019), Trends (FR-024), JTBD (FR-025),
+#        OST (FR-066/FR-067), Multi-Framework Scoring (FR-073), Quarterly Roadmap (FR-074)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/workspaces/{workspace_id}/feedback/clusters",
+    response_model=FeedbackClustersResponse,
+)
+def get_workspace_feedback_clusters(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+    distance_threshold: Annotated[float | None, Query(ge=0.05, le=0.95)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 250,
+) -> FeedbackClustersResponse:
+    """FR-019: Cluster workspace feedback semantically with an explicit unclustered outlier bucket."""
+    records = feedback_store.list_records_for_analysis(
+        workspace_id=auth_ctx.workspace_id,
+        limit=limit,
+    )
+    cluster_inputs = [
+        FeedbackClusterInput(
+            id=r.id,
+            subject=r.subject,
+            body=r.body,
+            category=r.category,
+            sentiment=r.sentiment,
+            segment=r.segment,
+            embedding=r.embedding,
+        )
+        for r in records
+    ]
+    result = cluster_feedback_records(cluster_inputs, distance_threshold=distance_threshold)
+    return FeedbackClustersResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        **result.model_dump(),
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/feedback/trends",
+    response_model=FeedbackTrendsResponse,
+)
+def get_workspace_feedback_trends(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+    window_days: Annotated[int, Query(ge=1, le=365)] = 30,
+) -> FeedbackTrendsResponse:
+    """FR-024: Deterministic period-over-period feedback volume, category, and sentiment trends."""
+    records = feedback_store.list_records_for_analysis(
+        workspace_id=auth_ctx.workspace_id,
+        limit=500,
+    )
+    trend_inputs = [
+        FeedbackTrendInput(
+            id=r.id,
+            category=r.category,
+            sentiment=r.sentiment,
+            created_at=r.created_at,
+        )
+        for r in records
+    ]
+    result = compute_feedback_trends(trend_inputs, window_days=window_days)
+    return FeedbackTrendsResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        **result.model_dump(),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/feedback/jtbd",
+    response_model=JtbdInsightsResponse,
+)
+def generate_workspace_jtbd(
+    body: GenerateJtbdRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_discovery_mutation_role)],
+    feedback_store: Annotated[FeedbackStore, Depends(get_feedback_store)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_jtbd_model_adapter)],
+) -> JtbdInsightsResponse:
+    """FR-025: Generate evidence-grounded JTBD & Problem Statements (admin/pm only)."""
+    try:
+        output = generate_jtbd_insights(
+            workspace_id=auth_ctx.workspace_id,
+            feedback_store=feedback_store,
+            model_adapter=model_adapter,
+            focus_query=body.focus_query,
+            limit=body.limit,
+        )
+    except (AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during JTBD synthesis.",
+        ) from exc
+    return JtbdInsightsResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        **output.model_dump(),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}/ost",
+    response_model=OpportunityOstResponse,
+)
+def generate_opportunity_ost(
+    opportunity_id: uuid.UUID,
+    body: GenerateOstRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_discovery_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+    model_adapter: Annotated[StructuredModelAdapter, Depends(get_ost_model_adapter)],
+) -> OpportunityOstResponse:
+    """FR-066/FR-067: Generate and persist Solution Hypotheses & Opportunity Solution Tree."""
+    detail = opportunity_store.get_opportunity_detail(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+    )
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    try:
+        ost = generate_opportunity_solution_tree(
+            opportunity=detail,
+            model_adapter=model_adapter,
+            desired_outcome_hint=body.desired_outcome_hint,
+        )
+    except (AllProvidersFailedError, ModelAdapterError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider failed during Opportunity Solution Tree generation.",
+        ) from exc
+
+    updated = opportunity_store.save_ost(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        solution_hypotheses=[s.model_dump() for s in ost.solution_hypotheses],
+        ost_tree=ost.model_dump(),
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    return OpportunityOstResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        ost=ost,
+        opportunity=updated,
+    )
+
+
+@router.patch(
+    "/workspaces/{workspace_id}/opportunities/{opportunity_id}/scoring",
+    response_model=OpportunityScoringUpdateResponse,
+)
+def patch_opportunity_scoring_and_roadmap(
+    opportunity_id: uuid.UUID,
+    body: UpdateOpportunityScoringRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_discovery_mutation_role)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+) -> OpportunityScoringUpdateResponse:
+    """FR-073/FR-074: Update active scoring framework, deterministic ICE/Weighted score, and quarter/theme."""
+    ice_result: IceCalculationResult | None = None
+    weighted_result: WeightedCalculationResult | None = None
+
+    try:
+        if body.ice_inputs is not None:
+            ice_result = calculate_ice(body.ice_inputs)
+        if body.weighted_inputs is not None:
+            weighted_result = calculate_weighted_score(body.weighted_inputs)
+    except PrioritizationValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "INVALID_PRIORITIZATION_INPUT", "field": exc.field, "message": str(exc)},
+        ) from exc
+
+    update_quarter = body.clear_target_quarter or body.target_quarter is not None
+    quarter_val: RoadmapQuarter | None = None if body.clear_target_quarter else body.target_quarter
+    update_theme = body.strategic_theme is not None
+
+    updated = opportunity_store.update_scoring_and_roadmap(
+        workspace_id=auth_ctx.workspace_id,
+        opportunity_id=opportunity_id,
+        active_scoring_framework=body.active_scoring_framework,
+        ice_inputs=ice_result.model_dump() if ice_result is not None else None,
+        ice_score=ice_result.ice_score if ice_result is not None else None,
+        update_ice=ice_result is not None,
+        weighted_inputs=weighted_result.model_dump() if weighted_result is not None else None,
+        weighted_score=weighted_result.weighted_score if weighted_result is not None else None,
+        update_weighted=weighted_result is not None,
+        target_quarter=quarter_val,
+        update_quarter=update_quarter,
+        strategic_theme=body.strategic_theme,
+        update_theme=update_theme,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "OPPORTUNITY_NOT_FOUND",
+                "message": "Opportunity not found in this workspace.",
+            },
+        )
+    return OpportunityScoringUpdateResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        opportunity=updated,
+        ice_result=ice_result,
+        weighted_result=weighted_result,
+    )
+
+
+def _active_framework_score(opp: OpportunityRecord) -> float | None:
+    if opp.active_scoring_framework == "ice":
+        return opp.ice_score
+    if opp.active_scoring_framework == "weighted":
+        return opp.weighted_score
+    return opp.latest_score.rice_score if opp.latest_score is not None else None
+
+
+@router.get(
+    "/workspaces/{workspace_id}/roadmap/quarterly",
+    response_model=QuarterlyRoadmapResponse,
+)
+def get_workspace_quarterly_roadmap(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_workspace_member)],
+    opportunity_store: Annotated[OpportunityStore, Depends(get_opportunity_store)],
+) -> QuarterlyRoadmapResponse:
+    """FR-074: Group workspace opportunities into Q1-Q4 quarterly lanes plus Unscheduled."""
+    items = opportunity_store.list_opportunities(workspace_id=auth_ctx.workspace_id)
+    quarters: dict[RoadmapQuarter, list[OpportunityRecord]] = {
+        "Q1": [],
+        "Q2": [],
+        "Q3": [],
+        "Q4": [],
+    }
+    unscheduled: list[OpportunityRecord] = []
+
+    for opp in items:
+        if opp.target_quarter in quarters:
+            quarters[opp.target_quarter].append(opp)
+        else:
+            unscheduled.append(opp)
+
+    def _sort_key(o: OpportunityRecord) -> tuple[bool, float, str]:
+        s = _active_framework_score(o)
+        return (s is None, -(s if s is not None else 0.0), o.title.lower())
+
+    for q in ("Q1", "Q2", "Q3", "Q4"):
+        q_key: RoadmapQuarter = q
+        quarters[q_key].sort(key=_sort_key)
+    unscheduled.sort(key=_sort_key)
+
+    return QuarterlyRoadmapResponse(
+        workspace_id=str(auth_ctx.workspace_id),
+        quarters=quarters,
+        unscheduled=unscheduled,
+        total_count=len(items),
+    )
