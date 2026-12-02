@@ -33,6 +33,8 @@ from app.api.v1.schemas import (
     DemoSeedSummary,
     DiscoverOpportunitiesRequest,
     DiscoverOpportunitiesResponse,
+    EditApprovalRequest,
+    EditApprovalResponse,
     EvaluationsSummaryResponse,
     FeedbackClustersResponse,
     FeedbackListResponse,
@@ -181,6 +183,7 @@ from app.services.feedback_clustering import FeedbackClusterInput, cluster_feedb
 from app.services.feedback_trends import FeedbackTrendInput, compute_feedback_trends
 from app.services.governance import (
     ApprovalPayloadMismatchError,
+    ApprovalStateConflictError,
     ApprovalStatus,
     BudgetExceededError,
     compute_payload_hash,
@@ -2180,6 +2183,76 @@ def decide_workspace_approval(
     )
     assert updated is not None
     return updated
+
+
+@router.post(
+    "/workspaces/{workspace_id}/approvals/{approval_id}/edit",
+    response_model=EditApprovalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def edit_workspace_approval(
+    approval_id: uuid.UUID,
+    body: EditApprovalRequest,
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_approval_decision_role)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    cp_factory: Annotated[
+        Callable[[], contextlib.AbstractContextManager[Any]],
+        Depends(get_approval_checkpointer_factory),
+    ],
+) -> EditApprovalResponse:
+    """FR-081/FR-094 (SD Part 6.2): Supersede a pending approval and create a new pending version."""
+    new_approval_id = uuid.uuid4()
+    new_thread_id = f"approval-{new_approval_id}"
+    payload_dict: dict[str, Any] = dict(body.payload_json)
+    new_payload_hash = compute_payload_hash(payload_dict)
+    new_idempotency_key = f"{auth_ctx.workspace_id}:edit:{new_approval_id}"
+
+    try:
+        result = governance_store.supersede_and_create_approval(
+            workspace_id=auth_ctx.workspace_id,
+            previous_approval_id=approval_id,
+            new_approval_id=new_approval_id,
+            new_thread_id=new_thread_id,
+            title=body.title,
+            payload_json=payload_dict,
+            payload_hash=new_payload_hash,
+            idempotency_key=new_idempotency_key,
+            edited_by=auth_ctx.user.user_id,
+            rationale=body.rationale.strip() or None,
+        )
+    except ApprovalStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "APPROVAL_ALREADY_DECIDED", "message": str(exc)},
+        ) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "APPROVAL_NOT_FOUND",
+                "message": "Action approval not found in this workspace.",
+            },
+        )
+
+    superseded_rec, new_rec = result
+    with cp_factory() as checkpointer:
+        start_approval_graph(
+            checkpointer=checkpointer,
+            thread_id=new_rec.thread_id,
+            approval_id=new_rec.id,
+            workspace_id=str(auth_ctx.workspace_id),
+            action_type=new_rec.action_type,
+            title=new_rec.title,
+            payload_json=payload_dict,
+            payload_hash=new_payload_hash,
+            idempotency_key=new_rec.idempotency_key,
+        )
+
+    return EditApprovalResponse(
+        superseded_approval=superseded_rec,
+        new_approval=new_rec,
+    )
 
 
 @router.post(

@@ -33,6 +33,7 @@ from app.db.governance import InMemoryGovernanceStore
 from app.db.run_events import InMemoryRunEventStore
 from app.main import create_app
 from app.orchestration.approval_graph import (
+    build_approval_graph,
     resume_approval_graph,
     start_approval_graph,
 )
@@ -444,3 +445,207 @@ def test_workspace_budgets_admin_rbac_and_429_enforcement() -> None:
     assert blocked.status_code == 429
     assert blocked.json()["detail"]["code"] == "BUDGET_EXCEEDED"
     assert llm_invoked["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. FR-094 / SD Part 6.2: Backend-Restart Survival & Unanswered Pending Guard
+# ---------------------------------------------------------------------------
+def test_approval_graph_survives_backend_restart_and_unanswered_never_executes() -> None:
+    from langgraph.types import Command
+
+    persistent_saver = MemorySaver()
+    exec_calls: list[dict[str, Any]] = []
+
+    def _executor(proposal: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(proposal)
+        return {"dry_run": True, "action_type": proposal["action_type"], "restarted": True}
+
+    # 1. Pause an approval workflow using graph instance #1
+    payload_a = {"repo": "taskflow/app", "title": "Restart survival approve"}
+    hash_a = compute_payload_hash(payload_a)
+    tid_a = f"approval-restart-{uuid.uuid4()}"
+    graph_before_restart = build_approval_graph(checkpointer=persistent_saver, executor=_executor)
+    graph_before_restart.invoke(
+        {
+            "approval_id": str(uuid.uuid4()),
+            "workspace_id": str(WS_A),
+            "action_type": "create_github_issue_draft",
+            "title": "Restart survival approve",
+            "payload_json": payload_a,
+            "payload_hash": hash_a,
+            "idempotency_key": f"idem-{uuid.uuid4()}",
+        },
+        config={"configurable": {"thread_id": tid_a}},
+    )
+
+    # 2. Pause a second workflow that remains unanswered (pending)
+    payload_unanswered = {"repo": "taskflow/app", "title": "Never answered"}
+    hash_unanswered = compute_payload_hash(payload_unanswered)
+    tid_unanswered = f"approval-unanswered-{uuid.uuid4()}"
+    graph_before_restart.invoke(
+        {
+            "approval_id": str(uuid.uuid4()),
+            "workspace_id": str(WS_A),
+            "action_type": "create_github_issue_draft",
+            "title": "Never answered",
+            "payload_json": payload_unanswered,
+            "payload_hash": hash_unanswered,
+            "idempotency_key": f"idem-{uuid.uuid4()}",
+        },
+        config={"configurable": {"thread_id": tid_unanswered}},
+    )
+    assert len(exec_calls) == 0
+
+    # 3. Simulate backend restart: discard graph_before_restart and compile brand-new graph #2
+    #    against the exact same persistent checkpointer
+    del graph_before_restart
+    graph_after_restart = build_approval_graph(checkpointer=persistent_saver, executor=_executor)
+
+    resumed_a = graph_after_restart.invoke(
+        Command(
+            resume={
+                "decision": "approve",
+                "actor_user_id": str(USER_ADMIN),
+                "actor_role": "admin",
+                "expected_payload_hash": hash_a,
+                "rationale": "Approved after backend restart.",
+            }
+        ),
+        config={"configurable": {"thread_id": tid_a}},
+    )
+    assert resumed_a["status"] == "executed"
+    assert resumed_a["execution_result"]["dry_run"] is True
+    assert len(exec_calls) == 1
+
+    # Unanswered thread remains paused and NEVER executes
+    unanswered_snapshot = graph_after_restart.get_state(
+        {"configurable": {"thread_id": tid_unanswered}}
+    )
+    assert unanswered_snapshot.values["status"] == "WAITING_APPROVAL"
+    assert unanswered_snapshot.values.get("execution_result") is None
+    assert len(exec_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. FR-081 / FR-094 / SD Part 6.2: Edit -> Superseded + New Approval Version
+# ---------------------------------------------------------------------------
+def test_approval_edit_supersedes_old_version_creates_v2_and_audits_all_fields() -> None:
+    gov_store = InMemoryGovernanceStore()
+    event_store = InMemoryRunEventStore()
+    saver = MemorySaver()
+
+    pm_client = _build_client(
+        role="pm", workspace_id=WS_A, gov_store=gov_store, event_store=event_store, saver=saver
+    )
+    admin_client = _build_client(
+        role="admin", workspace_id=WS_A, gov_store=gov_store, event_store=event_store, saver=saver
+    )
+    analyst_client = _build_client(
+        role="analyst", workspace_id=WS_A, gov_store=gov_store, event_store=event_store, saver=saver
+    )
+    ws_b_admin = _build_client(
+        role="admin", workspace_id=WS_B, gov_store=gov_store, event_store=event_store, saver=saver
+    )
+
+    # 1. Propose v1 approval
+    v1_payload = {"repo": "taskflow/app", "priority": "P2", "scope": "initial"}
+    v1_resp = pm_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals",
+        json={
+            "action_type": "create_github_issue_draft",
+            "title": "Draft v1: Async Export",
+            "payload_json": v1_payload,
+        },
+    )
+    assert v1_resp.status_code == 201
+    v1 = v1_resp.json()
+    assert v1["action_version"] == 1
+    assert v1["status"] == "pending"
+    assert v1["execution_result_json"] is None
+
+    # 2. Analyst cannot edit (403 INSUFFICIENT_ROLE); cross-workspace admin gets 404
+    bad_role = analyst_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v1['id']}/edit",
+        json={"payload_json": {"repo": "taskflow/app", "priority": "P1"}},
+    )
+    assert bad_role.status_code == 403
+    assert bad_role.json()["detail"]["code"] == "INSUFFICIENT_ROLE"
+
+    bad_ws = ws_b_admin.post(
+        f"/api/v1/workspaces/{WS_B}/approvals/{v1['id']}/edit",
+        json={"payload_json": {"repo": "taskflow/app", "priority": "P1"}},
+    )
+    assert bad_ws.status_code == 404
+
+    # 3. PM edits pending v1 -> v1 becomes 'superseded', v2 created as 'pending' with action_version=2
+    v2_payload = {"repo": "taskflow/app", "priority": "P0", "scope": "revised-enterprise"}
+    edit_resp = pm_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v1['id']}/edit",
+        json={
+            "title": "Draft v2: Async Export (P0)",
+            "payload_json": v2_payload,
+            "rationale": "Escalated priority to P0 after reviewing enterprise churn impact.",
+        },
+    )
+    assert edit_resp.status_code == 201
+    edit_body = edit_resp.json()
+    superseded = edit_body["superseded_approval"]
+    v2 = edit_body["new_approval"]
+
+    assert superseded["id"] == v1["id"]
+    assert superseded["status"] == "superseded"
+    assert superseded["decided_by"] == str(USER_PM)
+    assert superseded["decided_at"] is not None
+    assert superseded["execution_result_json"] is None
+
+    assert v2["id"] != v1["id"]
+    assert v2["action_version"] == 2
+    assert v2["status"] == "pending"
+    assert v2["title"] == "Draft v2: Async Export (P0)"
+    assert v2["payload_json"] == v2_payload
+    assert v2["payload_hash"] == compute_payload_hash(v2_payload)
+    assert v2["payload_hash"] != v1["payload_hash"]
+    assert v2["idempotency_key"] != v1["idempotency_key"]
+
+    # 4. Prior superseded v1 can NEVER be approved or executed (409 APPROVAL_ALREADY_DECIDED)
+    stale_v1 = admin_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v1['id']}/decision",
+        json={"decision": "approve", "payload_hash": v1["payload_hash"]},
+    )
+    assert stale_v1.status_code == 409
+    assert stale_v1.json()["detail"]["code"] == "APPROVAL_ALREADY_DECIDED"
+
+    # 5. Earlier v1 payload_hash cannot authorize revised v2 (409 APPROVAL_PAYLOAD_MISMATCH)
+    stale_hash_on_v2 = admin_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v2['id']}/decision",
+        json={"decision": "approve", "payload_hash": v1["payload_hash"]},
+    )
+    assert stale_hash_on_v2.status_code == 409
+    assert stale_hash_on_v2.json()["detail"]["code"] == "APPROVAL_PAYLOAD_MISMATCH"
+
+    # 6. Admin approves v2 with revised payload_hash -> executes dry-run with complete audit trail
+    approve_v2 = admin_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v2['id']}/decision",
+        json={
+            "decision": "approve",
+            "payload_hash": v2["payload_hash"],
+            "rationale": "Approved revised P0 scope.",
+        },
+    )
+    assert approve_v2.status_code == 200
+    decided = approve_v2.json()
+    assert decided["status"] == "executed"
+    assert decided["decided_by"] == str(USER_ADMIN)
+    assert decided["decided_at"] is not None
+    assert decided["decision_rationale"] == "Approved revised P0 scope."
+    assert decided["payload_json"] == v2_payload
+    assert decided["payload_hash"] == v2["payload_hash"]
+    assert decided["execution_result_json"]["dry_run"] is True
+
+    # 7. Replay of v2 decision is idempotent-blocked (409) with zero duplicate execution
+    replay_v2 = admin_client.post(
+        f"/api/v1/workspaces/{WS_A}/approvals/{v2['id']}/decision",
+        json={"decision": "approve", "payload_hash": v2["payload_hash"]},
+    )
+    assert replay_v2.status_code == 409
+    assert replay_v2.json()["detail"]["code"] == "APPROVAL_ALREADY_DECIDED"

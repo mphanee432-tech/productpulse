@@ -367,6 +367,17 @@ class ApprovalDecisionRequest(BaseModel):
     rationale: str = Field(default="", max_length=1000)
 
 
+class EditApprovalRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=3, max_length=200)
+    payload_json: dict[str, object]
+    rationale: str = Field(default="", max_length=1000)
+
+
+class EditApprovalResponse(BaseModel):
+    superseded_approval: ActionApprovalRecord
+    new_approval: ActionApprovalRecord
+
+
 class ApprovalListResponse(BaseModel):
     workspace_id: str
     items: list[ActionApprovalRecord]

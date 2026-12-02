@@ -2,7 +2,7 @@
 
 - **Release:** **V3 — Governed AI Decision Platform** (`v3.0.0-rc1`)
 - **Date:** `2026-12-01`
-- **Status:** Engineering Complete (`V0`–`V3-S5` verified offline + live `FR-100`, `FR-101`, `FR-102`, `FR-104` executed); **Awaiting Product Owner sign-off (`HLG-01`–`HLG-04`), live `FR-103` model comparison, and live cloud smoke-test (`POC-09`)**.
+- **Status:** Engineering Complete (`V0`–`V3-S5` + V3 approval hardening verified offline; live `FR-100`, `FR-101`, `FR-102`, `FR-104` executed; **`HLG-01`–`HLG-04` Approved by Product Owner**); **Awaiting `POC-09` live cloud smoke-test, optional live `FR-103` model comparison, and formal V3 release sign-off**.
 - **Canonical References:** [PRD](../product/prd.md) · [System Design](../architecture/systemdesig.md) · [ADR-001](../adr/001-llm-gateway-policy.md) · [ADR-002](../adr/002-hosting-and-deployment-split.md) · [V0 Technical Validation](../poc/v0-technical-validation-report.md) · [Progress Register](../progress.md)
 
 ---
@@ -105,18 +105,31 @@ All figures below are read directly from persisted artifacts in `docs/evals/` an
 
 ---
 
-## 5. Open Governance Decisions (`HLG-01`–`HLG-04`)
+## 5. Standing Governance Decisions (`HLG-01`–`HLG-04`)
 
-| Decision ID | Policy Summary | Recommended Option | Status |
+| Decision ID | Policy Summary | Approved Option | Status |
 |---|---|---|---|
-| **HLG-01** | Human Product Owner acceptance authority for release & architecture changes | **Option A:** Retain explicit Product Owner acceptance | **Awaiting Product Owner sign-off** |
-| **HLG-02** | Critic & Evaluation Agent baseline model isolation | **Option A:** Same model in a separate, clean context | **Awaiting Product Owner sign-off** |
-| **HLG-03** | Runtime retry, LLM call, and deadline budgets | **Option B:** Per-task caps calibrated from POC measurements (currently `2` retries, `8` LLM calls, `60s`) | **Awaiting Product Owner sign-off** |
-| **HLG-04** | Concise root `AGENTS.md` engineering map (`< 10 KB`) + `docs/progress.md` | **Option A:** Keep concise root map + durable progress register | **Awaiting Product Owner sign-off** |
+| **HLG-01** | Human Product Owner acceptance authority for release & architecture changes | **Option A:** Retain explicit Product Owner acceptance | **Approved by Product Owner (`2026-12-02`)** |
+| **HLG-02** | Critic & Evaluation Agent baseline model isolation | **Option A:** Same model in a separate, clean context | **Approved by Product Owner (`2026-12-02`)** |
+| **HLG-03** | Runtime retry, LLM call, and deadline budgets | **Option B:** Per-task caps calibrated from POC measurements (currently `2` retries, `8` LLM calls, `60s`) | **Approved by Product Owner (`2026-12-02`)** |
+| **HLG-04** | Concise root `AGENTS.md` engineering map (`< 10 KB`) + `docs/progress.md` | **Option A:** Keep concise root map + durable progress register | **Approved by Product Owner (`2026-12-02`)** |
 
 ---
 
-## 6. Known Limitations & Technical Debt Register
+## 6. V3 Persistent Approvals (`FR-081` / `FR-094` / `SD` Part 6.2) `done_when` Verification
+
+| Criterion | Requirement | Verified Test Evidence (`apps/api/tests/test_v3_hitl_and_budgets_unit.py`) | Status |
+|---|---|---|---|
+| **(a) Backend-Restart Survival** | Paused `interrupt()` thread resumes cleanly on a brand-new compiled graph instance against the same checkpointer | `test_approval_graph_survives_backend_restart_and_unanswered_never_executes` | **PASS** |
+| **(b) Workspace RBAC & Tenant Isolation** | Only same-workspace `admin`/`pm` can propose, edit, or decide; `analyst`/`viewer` -> `403 INSUFFICIENT_ROLE`; non-member -> `403`; cross-workspace `approval_id` -> `404` | `test_approval_routes_tamper_protection_idempotency_rbac_and_isolation` & `test_approval_edit_supersedes_old_version_creates_v2_and_audits_all_fields` | **PASS** |
+| **(c) Complete Audit Trail** | Persists `decided_by`, `decided_at`, `status`, `decision_rationale`, and exact `payload_json` + SHA-256 `payload_hash` | `test_approval_edit_supersedes_old_version_creates_v2_and_audits_all_fields` | **PASS** |
+| **(d) Idempotency & Tamper Protection** | Replay returns `409 APPROVAL_ALREADY_DECIDED` with zero duplicate execution; changed payload cannot run under earlier hash (`409 APPROVAL_PAYLOAD_MISMATCH`) | `test_approval_routes_tamper_protection_idempotency_rbac_and_isolation` & `test_approval_edit_supersedes_old_version_creates_v2_and_audits_all_fields` | **PASS** |
+| **(e) Reject & Edit → Superseded New Version** | Reject terminates cleanly without execution; editing a `pending` approval marks prior row `superseded` (un-executable) and creates a new `pending` row with `action_version + 1` and new `payload_hash` | `test_approval_graph_interrupt_pause_resume_and_reject` & `test_approval_edit_supersedes_old_version_creates_v2_and_audits_all_fields` | **PASS** |
+| **(f) Unanswered Pending Guard** | Unanswered `pending` approval requests stay `WAITING_APPROVAL` and never execute (`dry_run` executor call count `== 0`) | `test_approval_graph_survives_backend_restart_and_unanswered_never_executes` | **PASS** |
+
+---
+
+## 7. Known Limitations & Technical Debt Register
 
 1. **Free-Tier LLM Cost Telemetry (`unavailable_free_tier`):** Running on free-tier Gemini AI Studio endpoints does not expose billed USD invoices; LLM call counts and token volumes are tracked as observable proxies rather than fabricating `$0.00` paid unit costs.
 2. **Free-Tier Latency Tail & Render Cold Starts:** V1 simple-query P95 (`47,403.74 ms`) and `single_agent` V3 P95 (`42,440.67 ms`) reflect free-tier provider variance; Render free-tier instances also incur cold-start wake latency on idle traffic.

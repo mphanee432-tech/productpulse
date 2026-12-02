@@ -366,8 +366,19 @@ def test_evaluations_api_v3_pending_available_rbac_and_no_fabricated_files(
                 f"Unexpected non-live V3 artifact on disk: {json_path}"
             )
             assert data.get("generated_at_utc")
+            has_results = bool(
+                data.get("cases")
+                or data.get("case_results")
+                or data.get("deterministic_gates")
+                or data.get("single_agent")
+                or data.get("total_cases")
+            )
+            assert has_results, f"Live V3 artifact missing measured results: {json_path}"
         else:
             assert not md_path.exists(), f"Orphan Markdown artifact without live JSON: {md_path}"
+
+    # FR-103 multi-model comparison has not yet been run live
+    assert not DEFAULT_V3_FR103_JSON_PATH.exists()
 
     # Unauthenticated -> 401
     assert TestClient(create_app()).get(f"/api/v1/workspaces/{WS_A}/evaluations").status_code == 401

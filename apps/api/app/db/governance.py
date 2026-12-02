@@ -21,6 +21,7 @@ from app.services.governance import (
     DEFAULT_PER_RUN_LLM_CALL_LIMIT,
     DEFAULT_PER_RUN_TOKEN_LIMIT,
     ActionType,
+    ApprovalStateConflictError,
     ApprovalStatus,
     BudgetExceededError,
 )
@@ -162,6 +163,21 @@ class GovernanceStore(Protocol):
         decision_rationale: str | None,
         execution_result_json: dict[str, Any] | None = None,
     ) -> ActionApprovalRecord | None: ...
+
+    def supersede_and_create_approval(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        previous_approval_id: uuid.UUID,
+        new_approval_id: uuid.UUID,
+        new_thread_id: str,
+        title: str | None,
+        payload_json: dict[str, Any],
+        payload_hash: str,
+        idempotency_key: str,
+        edited_by: uuid.UUID,
+        rationale: str | None,
+    ) -> tuple[ActionApprovalRecord, ActionApprovalRecord] | None: ...
 
 
 def apply_v3_governance_migration(database_url: str) -> None:
@@ -609,6 +625,98 @@ class PostgresGovernanceStore:
             row = cur.fetchone()
         return _row_to_approval(dict(row)) if row is not None else None
 
+    def supersede_and_create_approval(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        previous_approval_id: uuid.UUID,
+        new_approval_id: uuid.UUID,
+        new_thread_id: str,
+        title: str | None,
+        payload_json: dict[str, Any],
+        payload_hash: str,
+        idempotency_key: str,
+        edited_by: uuid.UUID,
+        rationale: str | None,
+    ) -> tuple[ActionApprovalRecord, ActionApprovalRecord] | None:
+        ws_str = str(workspace_id)
+        prev_str = str(previous_approval_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute(
+                """
+                SELECT id, workspace_id, investigation_id, thread_id, action_type,
+                       action_version, title, payload_json, payload_hash, status,
+                       idempotency_key, requested_by, decided_by, decision_rationale,
+                       execution_result_json, decided_at, executed_at, created_at
+                FROM public.action_approvals
+                WHERE workspace_id = %s::uuid AND id = %s::uuid
+                FOR UPDATE
+                """,
+                (ws_str, prev_str),
+            )
+            prev_row = cur.fetchone()
+            if prev_row is None:
+                return None
+            prev = _row_to_approval(dict(prev_row))
+            if prev.status != "pending":
+                raise ApprovalStateConflictError(
+                    f"Approval is already in terminal state '{prev.status}' and cannot be edited."
+                )
+
+            cur.execute(
+                """
+                UPDATE public.action_approvals
+                SET status = 'superseded',
+                    decided_by = %s::uuid,
+                    decision_rationale = %s,
+                    decided_at = now()
+                WHERE workspace_id = %s::uuid AND id = %s::uuid
+                RETURNING id, workspace_id, investigation_id, thread_id, action_type,
+                          action_version, title, payload_json, payload_hash, status,
+                          idempotency_key, requested_by, decided_by, decision_rationale,
+                          execution_result_json, decided_at, executed_at, created_at
+                """,
+                (str(edited_by), rationale, ws_str, prev_str),
+            )
+            sup_row = cur.fetchone()
+            assert sup_row is not None
+
+            next_title = (title.strip() if title and title.strip() else prev.title)
+            next_version = prev.action_version + 1
+            cur.execute(
+                """
+                INSERT INTO public.action_approvals (
+                    id, workspace_id, investigation_id, thread_id, action_type,
+                    action_version, title, payload_json, payload_hash, status,
+                    idempotency_key, requested_by
+                )
+                VALUES (
+                    %s::uuid, %s::uuid, %s::uuid, %s, %s,
+                    %s, %s, %s::jsonb, %s, 'pending', %s, %s::uuid
+                )
+                RETURNING id, workspace_id, investigation_id, thread_id, action_type,
+                          action_version, title, payload_json, payload_hash, status,
+                          idempotency_key, requested_by, decided_by, decision_rationale,
+                          execution_result_json, decided_at, executed_at, created_at
+                """,
+                (
+                    str(new_approval_id),
+                    ws_str,
+                    prev.investigation_id,
+                    new_thread_id,
+                    prev.action_type,
+                    next_version,
+                    next_title,
+                    json.dumps(payload_json),
+                    payload_hash,
+                    idempotency_key,
+                    str(edited_by),
+                ),
+            )
+            new_row = cur.fetchone()
+            assert new_row is not None
+        return (_row_to_approval(dict(sup_row)), _row_to_approval(dict(new_row)))
+
 
 class InMemoryGovernanceStore:
     """Thread-safe in-memory governance store for fast offline unit tests."""
@@ -856,3 +964,56 @@ class InMemoryGovernanceStore:
             )
             self._approvals[key] = updated
             return updated
+
+    def supersede_and_create_approval(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        previous_approval_id: uuid.UUID,
+        new_approval_id: uuid.UUID,
+        new_thread_id: str,
+        title: str | None,
+        payload_json: dict[str, Any],
+        payload_hash: str,
+        idempotency_key: str,
+        edited_by: uuid.UUID,
+        rationale: str | None,
+    ) -> tuple[ActionApprovalRecord, ActionApprovalRecord] | None:
+        ws_str = str(workspace_id)
+        prev_key = (ws_str, str(previous_approval_id))
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            prev = self._approvals.get(prev_key)
+            if prev is None:
+                return None
+            if prev.status != "pending":
+                raise ApprovalStateConflictError(
+                    f"Approval is already in terminal state '{prev.status}' and cannot be edited."
+                )
+            superseded = prev.model_copy(
+                update={
+                    "status": "superseded",
+                    "decided_by": str(edited_by),
+                    "decision_rationale": rationale,
+                    "decided_at": now_iso,
+                }
+            )
+            next_title = title.strip() if title and title.strip() else prev.title
+            new_rec = ActionApprovalRecord(
+                id=str(new_approval_id),
+                workspace_id=ws_str,
+                investigation_id=prev.investigation_id,
+                thread_id=new_thread_id,
+                action_type=prev.action_type,
+                action_version=prev.action_version + 1,
+                title=next_title,
+                payload_json=dict(payload_json),
+                payload_hash=payload_hash,
+                status="pending",
+                idempotency_key=idempotency_key,
+                requested_by=str(edited_by),
+                created_at=now_iso,
+            )
+            self._approvals[prev_key] = superseded
+            self._approvals[(ws_str, new_rec.id)] = new_rec
+            return (superseded, new_rec)

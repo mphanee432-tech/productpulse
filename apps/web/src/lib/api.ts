@@ -1799,6 +1799,28 @@ export async function decideWorkspaceApprovalApi(
   return parseJsonOrThrow<ActionApprovalRecord>(response);
 }
 
+export interface EditApprovalResponse {
+  superseded_approval: ActionApprovalRecord;
+  new_approval: ActionApprovalRecord;
+}
+
+export async function editWorkspaceApprovalApi(
+  workspaceId: string,
+  approvalId: string,
+  payload: { title?: string; payload_json: Record<string, unknown>; rationale: string },
+  accessToken: string,
+): Promise<EditApprovalResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/approvals/${approvalId}/edit`,
+    {
+      method: "POST",
+      headers: buildAuthHeaders(accessToken, true),
+      body: JSON.stringify(payload),
+    },
+  );
+  return parseJsonOrThrow<EditApprovalResponse>(response);
+}
+
 export async function resumeInvestigationApi(
   workspaceId: string,
   investigationId: string,

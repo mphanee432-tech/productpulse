@@ -21,6 +21,7 @@ import { useWorkspace } from "@/components/workspace-shell";
 import {
   createWorkspaceApprovalApi,
   decideWorkspaceApprovalApi,
+  editWorkspaceApprovalApi,
   fetchControlCenterOverview,
   fetchControlCenterRunDetail,
   fetchWorkspaceApprovals,
@@ -150,6 +151,41 @@ export default function AgentControlCenterPage() {
       void queryClient.invalidateQueries({
         queryKey: ["control-center-run", workspaceId, investigationId],
       });
+    },
+  });
+
+  const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState<string>("");
+  const [editNotes, setEditNotes] = useState<string>("");
+  const [editRationale, setEditRationale] = useState<string>("");
+
+  const editApprovalMutation = useMutation({
+    mutationFn: (vars: {
+      approvalId: string;
+      title: string;
+      notes: string;
+      rationale: string;
+      basePayload: Record<string, unknown>;
+    }) =>
+      editWorkspaceApprovalApi(
+        workspaceId,
+        vars.approvalId,
+        {
+          title: vars.title.trim() || undefined,
+          payload_json: {
+            ...vars.basePayload,
+            summary: vars.notes.trim() || "Revised proposal payload",
+          },
+          rationale: vars.rationale.trim(),
+        },
+        accessToken ?? "",
+      ),
+    onSuccess: () => {
+      setEditingApprovalId(null);
+      setEditTitle("");
+      setEditNotes("");
+      setEditRationale("");
+      void queryClient.invalidateQueries({ queryKey: ["workspace-approvals", workspaceId] });
     },
   });
 
@@ -703,7 +739,9 @@ export default function AgentControlCenterPage() {
                         ? "border-emerald-200 bg-emerald-50 text-emerald-800"
                         : item.status === "rejected"
                           ? "border-rose-200 bg-rose-50 text-rose-800"
-                          : "border-amber-200 bg-amber-50 text-amber-800"
+                          : item.status === "superseded"
+                            ? "border-slate-300 bg-slate-100 text-slate-600"
+                            : "border-amber-200 bg-amber-50 text-amber-800"
                     }`}
                   >
                     {item.status}
@@ -717,46 +755,124 @@ export default function AgentControlCenterPage() {
                 )}
 
                 {item.status === "pending" && canDecideApprovals && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3">
-                    <input
-                      type="text"
-                      value={rationaleById[item.id] ?? ""}
-                      onChange={(e) =>
-                        setRationaleById((prev) => ({ ...prev, [item.id]: e.target.value }))
-                      }
-                      placeholder="Decision rationale (optional)"
-                      className="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                    />
-                    <button
-                      type="button"
-                      disabled={decideMutation.isPending}
-                      onClick={() =>
-                        decideMutation.mutate({
-                          approvalId: item.id,
-                          decision: "approve",
-                          payloadHash: item.payload_hash,
-                          rationale: rationaleById[item.id] ?? "",
-                        })
-                      }
-                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-                    >
-                      Approve &amp; Resume
-                    </button>
-                    <button
-                      type="button"
-                      disabled={decideMutation.isPending}
-                      onClick={() =>
-                        decideMutation.mutate({
-                          approvalId: item.id,
-                          decision: "reject",
-                          payloadHash: item.payload_hash,
-                          rationale: rationaleById[item.id] ?? "",
-                        })
-                      }
-                      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
-                    >
-                      Reject
-                    </button>
+                  <div className="mt-3 space-y-2 border-t border-slate-200 pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={rationaleById[item.id] ?? ""}
+                        onChange={(e) =>
+                          setRationaleById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="Decision rationale (optional)"
+                        className="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={decideMutation.isPending}
+                        onClick={() =>
+                          decideMutation.mutate({
+                            approvalId: item.id,
+                            decision: "approve",
+                            payloadHash: item.payload_hash,
+                            rationale: rationaleById[item.id] ?? "",
+                          })
+                        }
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                      >
+                        Approve &amp; Resume
+                      </button>
+                      <button
+                        type="button"
+                        disabled={decideMutation.isPending}
+                        onClick={() =>
+                          decideMutation.mutate({
+                            approvalId: item.id,
+                            decision: "reject",
+                            payloadHash: item.payload_hash,
+                            rationale: rationaleById[item.id] ?? "",
+                          })
+                        }
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingApprovalId === item.id) {
+                            setEditingApprovalId(null);
+                          } else {
+                            setEditingApprovalId(item.id);
+                            setEditTitle(item.title);
+                            setEditNotes(String(item.payload_json?.summary ?? ""));
+                            setEditRationale("");
+                          }
+                        }}
+                        className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                      >
+                        {editingApprovalId === item.id ? "Cancel Edit" : "Edit & New Version"}
+                      </button>
+                    </div>
+
+                    {editingApprovalId === item.id && (
+                      <div className="grid gap-2 rounded-lg border border-indigo-200 bg-white p-3 sm:grid-cols-12">
+                        <div className="sm:col-span-4">
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Revised Title
+                          </label>
+                          <input
+                            type="text"
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                            className="mt-1 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Revised Payload Summary
+                          </label>
+                          <input
+                            type="text"
+                            value={editNotes}
+                            onChange={(e) => setEditNotes(e.target.value)}
+                            className="mt-1 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Revision Rationale
+                          </label>
+                          <input
+                            type="text"
+                            value={editRationale}
+                            onChange={(e) => setEditRationale(e.target.value)}
+                            placeholder="Why supersede v1?"
+                            className="mt-1 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                          />
+                        </div>
+                        <div className="flex justify-end sm:col-span-12">
+                          <button
+                            type="button"
+                            disabled={editApprovalMutation.isPending}
+                            onClick={() =>
+                              editApprovalMutation.mutate({
+                                approvalId: item.id,
+                                title: editTitle,
+                                notes: editNotes,
+                                rationale: editRationale,
+                                basePayload: item.payload_json ?? {},
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                          >
+                            {editApprovalMutation.isPending && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            )}
+                            Supersede v{item.action_version} &amp; Create v{item.action_version + 1}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
