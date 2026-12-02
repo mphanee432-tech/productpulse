@@ -9,6 +9,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.api.v1.routes import (
+    get_database_url,
     get_eval_artifacts_dir,
     get_run_event_store,
     require_workspace_member,
@@ -204,6 +205,7 @@ def test_control_center_overview_and_run_detail_rbac_and_isolation() -> None:
     non_member_app.dependency_overrides[get_jwt_verifier] = lambda: (
         lambda _tok: AuthenticatedUser(user_id=USER_ADMIN, email="outsider@productpulse.local")
     )
+    non_member_app.dependency_overrides[get_database_url] = lambda: "postgresql://unit-test-unused"
     non_member_app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: None)
     non_member_client = TestClient(non_member_app, headers={"Authorization": "Bearer valid"})
     assert non_member_client.get(f"/api/v1/workspaces/{WS_A}/agents/overview").status_code == 403

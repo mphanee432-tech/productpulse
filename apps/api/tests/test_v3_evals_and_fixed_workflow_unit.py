@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.v1.routes import (
+    get_database_url,
     get_eval_artifacts_dir,
     get_run_event_store,
     require_workspace_member,
@@ -388,6 +389,7 @@ def test_evaluations_api_v3_pending_available_rbac_and_no_fabricated_files(
     nm_app.dependency_overrides[get_jwt_verifier] = lambda: (
         lambda _t: AuthenticatedUser(user_id=USER_ADMIN, email="outsider@productpulse.local")
     )
+    nm_app.dependency_overrides[get_database_url] = lambda: "postgresql://unit-test-unused"
     nm_app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: None)
     assert (
         TestClient(nm_app, headers={"Authorization": "Bearer ok"})

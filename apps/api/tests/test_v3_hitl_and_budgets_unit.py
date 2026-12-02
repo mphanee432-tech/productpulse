@@ -82,8 +82,13 @@ def _build_client(
     app.dependency_overrides[get_approval_checkpointer_factory] = lambda: _mem_checkpointer
     app.dependency_overrides[get_database_url] = lambda: "postgresql://unit-test-unused"
     app.dependency_overrides[get_checkpoint_database_url] = lambda: "postgresql://unit-test-unused"
-    if model_adapter is not None:
-        app.dependency_overrides[get_model_adapter] = lambda: model_adapter
+    class _DefaultDummyModelAdapter:
+        def get_structured_model(self, _schema: type[Any]) -> Any:
+            raise AssertionError("Unexpected live model invocation in offline unit test.")
+
+    app.dependency_overrides[get_model_adapter] = lambda: (
+        model_adapter if model_adapter is not None else _DefaultDummyModelAdapter()
+    )
 
     class _DummyEmbed:
         def embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -185,6 +190,7 @@ def test_approval_routes_tamper_protection_idempotency_rbac_and_isolation() -> N
     nm_app.dependency_overrides[get_jwt_verifier] = lambda: (
         lambda _t: AuthenticatedUser(user_id=USER_ADMIN, email="outsider@productpulse.local")
     )
+    nm_app.dependency_overrides[get_database_url] = lambda: "postgresql://unit-test-unused"
     nm_app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: None)
     nm_client = TestClient(nm_app, headers={"Authorization": "Bearer valid"})
     assert nm_client.get(f"/api/v1/workspaces/{WS_A}/approvals").status_code == 403

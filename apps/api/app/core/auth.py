@@ -313,28 +313,34 @@ def ensure_demo_workspace_membership(
 
 
 def get_jwt_verifier() -> JwtVerifierFn:
-    """Provide the default Supabase JWT verifier (overridable in offline unit tests)."""
-    try:
-        settings = load_database_settings()
-    except DatabaseConfigError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Supabase Auth configuration is unavailable.",
-        ) from exc
+    """Provide a lazy Supabase JWT verifier (overridable in offline unit tests).
 
-    supabase_url = settings.supabase_url
-    pub_key = (
-        settings.supabase_publishable_key.get_secret_value().strip()
-        if settings.supabase_publishable_key is not None
-        else ""
-    )
-    if not supabase_url or not pub_key:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required for authentication.",
-        )
+    Resolves Supabase Auth settings only when a Bearer token is actually verified,
+    ensuring missing/empty Authorization headers always return 401 AUTH_REQUIRED
+    before touching environment configuration.
+    """
 
     def _verify(token: str) -> AuthenticatedUser:
+        try:
+            settings = load_database_settings()
+        except DatabaseConfigError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Supabase Auth configuration is unavailable.",
+            ) from exc
+
+        supabase_url = settings.supabase_url
+        pub_key = (
+            settings.supabase_publishable_key.get_secret_value().strip()
+            if settings.supabase_publishable_key is not None
+            else ""
+        )
+        if not supabase_url or not pub_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required for authentication.",
+            )
+
         return verify_supabase_jwt(
             token,
             supabase_url=supabase_url,

@@ -20,6 +20,7 @@ from app.agents.product_artifact import (
 )
 from app.api.v1.routes import (
     get_artifact_store,
+    get_database_url,
     get_model_adapter,
     get_opportunity_store,
     require_workspace_member,
@@ -456,6 +457,7 @@ def test_artifact_routes_versioning_approval_rbac_and_tenant_isolation() -> None
     nm_app.dependency_overrides[get_jwt_verifier] = lambda: (
         lambda _t: AuthenticatedUser(user_id=USER_ADMIN, email="outsider@productpulse.local")
     )
+    nm_app.dependency_overrides[get_database_url] = lambda: "postgresql://unit-test-unused"
     nm_app.dependency_overrides[get_membership_lookup] = lambda: (lambda *_a, **_kw: None)
     nm_client = TestClient(nm_app, headers={"Authorization": "Bearer valid"})
     assert nm_client.get(f"/api/v1/workspaces/{WS_A}/artifacts").status_code == 403
