@@ -19,6 +19,8 @@ from app.integrations.embeddings.gemini_embedding import (
     EmbeddingConfigError,
     EmbeddingSettings,
     GeminiEmbeddingAdapter,
+    format_document_for_embedding,
+    format_query_for_embedding,
     normalize_and_validate_vector,
 )
 from app.retrieval.hybrid_rag import (
@@ -172,9 +174,12 @@ class TestGeminiEmbeddingAdapterUnit:
             def __init__(self, contents: list[Any]) -> None:
                 self.embeddings = []
                 for content in contents:
-                    # Encode first character ordinal in index 0 to verify exact order preservation
+                    # Encode first payload character ordinal after "| text: " or "| query: "
                     text = content.parts[0].text
-                    vec = [float(ord(text[0])), 1.0] + [0.0] * (DEFAULT_GEMINI_EMBEDDING_DIMS - 2)
+                    payload = text.split("| text: ", 1)[-1].split("| query: ", 1)[-1]
+                    vec = [float(ord(payload[0])), 1.0] + [0.0] * (
+                        DEFAULT_GEMINI_EMBEDDING_DIMS - 2
+                    )
                     self.embeddings.append(_FakeEmbeddingItem(vec))
 
         class _FakeModels:
@@ -195,7 +200,13 @@ class TestGeminiEmbeddingAdapterUnit:
         settings = EmbeddingSettings(_env_file=None)  # type: ignore[call-arg]
         adapter = GeminiEmbeddingAdapter(settings=settings, client=_FakeClient(), batch_size=2)
 
-        doc_vecs = adapter.embed_documents(["alpha doc", "beta doc", "gamma doc"])
+        doc_vecs = adapter.embed_documents(
+            [
+                "alpha doc",
+                format_document_for_embedding("beta doc", title="Beta Title"),
+                "gamma doc",
+            ]
+        )
         query_vec = adapter.embed_query("slow dashboard timeout")
 
         assert len(doc_vecs) == 3
@@ -206,11 +217,25 @@ class TestGeminiEmbeddingAdapterUnit:
         assert len(calls) == 3
         assert calls[0]["model"] == DEFAULT_GEMINI_EMBEDDING_MODEL
         assert calls[0]["output_dimensionality"] == 1536
-        assert calls[0]["task_type"] == "RETRIEVAL_DOCUMENT"
+        assert calls[0]["task_type"] is None
         assert len(calls[0]["contents"]) == 2
-        assert calls[0]["contents"][0].parts[0].text == "alpha doc"
-        assert calls[0]["contents"][1].parts[0].text == "beta doc"
-        assert calls[2]["task_type"] == "RETRIEVAL_QUERY"
+        assert calls[0]["contents"][0].parts[0].text == "title: none | text: alpha doc"
+        assert calls[0]["contents"][1].parts[0].text == "title: Beta Title | text: beta doc"
+        assert calls[1]["contents"][0].parts[0].text == "title: none | text: gamma doc"
+        assert calls[2]["task_type"] is None
+        assert (
+            calls[2]["contents"][0].parts[0].text
+            == "task: search result | query: slow dashboard timeout"
+        )
+        # Verify idempotency of formatters
+        assert (
+            format_document_for_embedding("title: T | text: Body")
+            == "title: T | text: Body"
+        )
+        assert (
+            format_query_for_embedding("task: search result | query: slow")
+            == "task: search result | query: slow"
+        )
 
     def test_adapter_falls_back_per_item_when_batch_collapses_and_rejects_count_mismatch(
         self,
@@ -227,7 +252,8 @@ class TestGeminiEmbeddingAdapterUnit:
         class _CollapsingModels:
             def embed_content(self, *, model: str, contents: list[Any], config: Any) -> _FakeResponse:
                 text = contents[0].parts[0].text
-                vec = [float(ord(text[0])), 1.0] + [0.0] * (DEFAULT_GEMINI_EMBEDDING_DIMS - 2)
+                payload = text.split("| text: ", 1)[-1]
+                vec = [float(ord(payload[0])), 1.0] + [0.0] * (DEFAULT_GEMINI_EMBEDDING_DIMS - 2)
                 return _FakeResponse([vec])
 
         class _CollapsingClient:
@@ -343,6 +369,56 @@ class TestGeminiEmbeddingAdapterUnit:
             non_retry_adapter.embed_query("invalid")
         assert non_retry_attempts["count"] == 1
         assert non_retry_sleeps == []
+
+    def test_adapter_classifies_sanitized_errors_without_leaking_secrets_or_content(self) -> None:
+        settings = EmbeddingSettings(_env_file=None)  # type: ignore[call-arg]
+        secret_leak = "AIzaSySUPER_SECRET_KEY_12345"
+        confidential_text = "CONFIDENTIAL_CUSTOMER_REVENUE_999"
+
+        cases = [
+            (400, "INVALID_ARGUMENT", "invalid_request"),
+            (401, "UNAUTHENTICATED", "auth_error"),
+            (403, "PERMISSION_DENIED", "auth_error"),
+            (404, "NOT_FOUND", "model_not_found"),
+            (429, "RESOURCE_EXHAUSTED", "quota_exhausted"),
+            (503, "UNAVAILABLE", "service_error"),
+        ]
+
+        for code, api_status, expected_category in cases:
+            class _FakeApiError(RuntimeError):
+                pass
+
+            err = _FakeApiError(
+                f"HTTP {code} {api_status} key={secret_leak} doc={confidential_text}"
+            )
+            err.code = code  # type: ignore[attr-defined]
+            err.status = api_status  # type: ignore[attr-defined]
+
+            class _ErrorModels:
+                def embed_content(
+                    self, *, model: str, contents: list[Any], config: Any, _e: Exception = err
+                ) -> Any:
+                    raise _e
+
+            class _ErrorClient:
+                models = _ErrorModels()
+
+            adapter = GeminiEmbeddingAdapter(
+                settings=settings,
+                client=_ErrorClient(),
+                max_rate_limit_retries=0,
+            )
+            with pytest.raises(EmbeddingAdapterError) as exc_info:
+                adapter.embed_documents([confidential_text])
+
+            exc = exc_info.value
+            assert exc.error_category == expected_category
+            assert exc.http_status == code
+            msg = str(exc)
+            assert expected_category in msg
+            assert f"HTTP {code}" in msg
+            assert secret_leak not in msg
+            assert confidential_text not in msg
 
 
 class TestGovernedAnalyticsAndHybridRagOffline:

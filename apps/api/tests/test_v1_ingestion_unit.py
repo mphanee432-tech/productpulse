@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from app.api.v1 import routes as v1_routes
 from app.core.auth import AuthenticatedUser, get_jwt_verifier, get_membership_lookup
+from app.db.governance import InMemoryGovernanceStore
 from app.db.ingestion import InMemoryIngestionStore
 from app.main import app
 from app.retrieval.hybrid_rag import fuse_rrf_rankings
@@ -72,6 +73,7 @@ class _StubGitHubClient:
 @pytest.fixture()
 def client_with_ingestion() -> Any:
     store = InMemoryIngestionStore()
+    governance_store = InMemoryGovernanceStore()
     embedder = _StubEmbeddingAdapter()
     github_items = [
         {
@@ -120,6 +122,7 @@ def client_with_ingestion() -> Any:
     app.dependency_overrides[get_membership_lookup] = lambda: _lookup_role
     app.dependency_overrides[v1_routes.get_database_url] = lambda: "postgresql://stub/db"
     app.dependency_overrides[v1_routes.get_ingestion_store] = lambda: store
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: governance_store
     app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: embedder
     app.dependency_overrides[v1_routes.get_github_issues_client] = lambda: gh_client
 
@@ -362,3 +365,631 @@ def test_hybrid_rag_rrf_preserves_ingested_provenance_and_source_url() -> None:
     assert results[0].source_url == "https://github.com/PostHog/posthog/issues/101"
     assert results[0].external_id == "101"
     assert not any("Synthetic TaskFlow" in lim for lim in results[0].limitations)
+
+
+def test_csv_upload_degrades_to_fts_and_workspace_backfill_is_idempotent_and_isolated(
+    client_with_ingestion: Any,
+) -> None:
+    from app.integrations.embeddings.gemini_embedding import EmbeddingAdapterError
+
+    client, store, embedder, _gh, role_map = client_with_ingestion
+
+    class _FailingEmbeddingAdapter:
+        @property
+        def model_id(self) -> str:
+            return "gemini-embedding-2"
+
+        @property
+        def dimensions(self) -> int:
+            return 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            raise EmbeddingAdapterError(
+                "Gemini embedding call failed for model 'gemini-embedding-2' "
+                "[quota_exhausted, HTTP 429, RESOURCE_EXHAUSTED]: ClientError",
+                error_category="quota_exhausted",
+                http_status=429,
+            )
+
+        def embed_query(self, text: str) -> list[float]:
+            raise EmbeddingAdapterError("unavailable")
+
+    # 1. CSV upload fails embedding -> degrades cleanly to FTS with NULL embeddings + sanitized warning
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = (
+        lambda: _FailingEmbeddingAdapter()
+    )
+    csv_body = (
+        b"external_id,title,body,category\n"
+        b"bf-1,Timeout on export,Large CSV exports fail after 30s,performance\n"
+        b"bf-2,SSO redirect loop,Okta SAML login loops back to sign-in,security\n"
+    )
+    upload_resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Backfill CSV"},
+        files={"file": ("backfill.csv", csv_body, "text/csv")},
+    )
+    assert upload_resp.status_code == 201, upload_resp.text
+    job = upload_resp.json()["job"]
+    assert job["status"] == "COMPLETED"
+    assert job["imported_count"] == 2
+    assert any(
+        err["field"] == "embedding" and "quota_exhausted" in err["message"]
+        for err in job["errors"]
+    )
+
+    # Restore working embedding adapter for backfill
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: embedder
+
+    # 2. Viewer is blocked from triggering backfill (RBAC)
+    role_map[(WS_A, USER_ID)] = "viewer"
+    viewer_resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 100},
+    )
+    assert viewer_resp.status_code == 403
+    assert viewer_resp.json()["detail"]["code"] == "WORKSPACE_ACCESS_DENIED"
+    role_map[(WS_A, USER_ID)] = "admin"
+
+    # 3. Cross-workspace isolation: WS_B backfill must NOT touch WS_A's NULL records
+    ws_b_resp = client.post(
+        f"/api/v1/workspaces/{WS_B}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 100},
+    )
+    assert ws_b_resp.status_code == 200, ws_b_resp.text
+    assert ws_b_resp.json()["scanned"] == 0
+    assert ws_b_resp.json()["updated"] == 0
+
+    # 4. WS_A backfill updates the 2 NULL records in-place with official Gemini 2 title/text format
+    bf1 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 100},
+    )
+    assert bf1.status_code == 200, bf1.text
+    body1 = bf1.json()
+    assert body1["scanned"] == 2
+    assert body1["updated"] == 2
+    assert body1["remaining_null"] == 0
+    assert body1["warning"] is None
+    assert any(
+        t == "title: Timeout on export | text: Large CSV exports fail after 30s"
+        for t in embedder.embedded_texts
+    )
+    # Zero duplicate rows created
+    assert len(store._feedback) == 2
+
+    # 5. Second backfill (default force_reembed=False) is an idempotent no-op
+    bf2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 100},
+    )
+    assert bf2.status_code == 200, bf2.text
+    assert bf2.json()["scanned"] == 0
+    assert bf2.json()["updated"] == 0
+    assert bf2.json()["remaining_null"] == 0
+
+    # 6. Explicit force_reembed=True regenerates existing non-NULL vectors in-place
+    bf3 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 100, "force_reembed": True},
+    )
+    assert bf3.status_code == 200, bf3.text
+    assert bf3.json()["scanned"] == 2
+    assert bf3.json()["updated"] == 2
+    assert bf3.json()["force_reembed"] is True
+    assert len(store._feedback) == 2
+
+
+def test_backfill_force_reembed_rbac_matrix_and_unauthorized_workspace(
+    client_with_ingestion: Any,
+) -> None:
+    client, _store, embedder, _gh, role_map = client_with_ingestion
+    csv_body = b"external_id,title,body\nrb-1,Export lag,Slow CSV export\n"
+    up = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "RBAC CSV"},
+        files={"file": ("rbac.csv", csv_body, "text/csv")},
+    )
+    assert up.status_code == 201
+    embedder.embedded_texts.clear()
+
+    # PM and analyst: allowed for NULL-only (force_reembed=False), blocked for force_reembed=True
+    for role in ("pm", "analyst"):
+        role_map[(WS_A, USER_ID)] = role
+        ok_resp = client.post(
+            f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+            headers={"Authorization": "Bearer valid-token"},
+            json={"limit": 10, "force_reembed": False},
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+
+        denied = client.post(
+            f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+            headers={"Authorization": "Bearer valid-token"},
+            json={"limit": 10, "force_reembed": True},
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["detail"]["code"] == "INSUFFICIENT_ROLE"
+        assert embedder.embedded_texts == []
+
+    # Viewer: blocked for both
+    role_map[(WS_A, USER_ID)] = "viewer"
+    for force in (False, True):
+        v_resp = client.post(
+            f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+            headers={"Authorization": "Bearer valid-token"},
+            json={"limit": 10, "force_reembed": force},
+        )
+        assert v_resp.status_code == 403
+        assert v_resp.json()["detail"]["code"] == "WORKSPACE_ACCESS_DENIED"
+
+    # Unauthorized workspace (user is not a member of WS_C)
+    ws_c = uuid.UUID("33333333-3333-4333-8333-333333333333")
+    unauth = client.post(
+        f"/api/v1/workspaces/{ws_c}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": False},
+    )
+    assert unauth.status_code == 403
+    assert unauth.json()["detail"]["code"] == "WORKSPACE_ACCESS_DENIED"
+    assert embedder.embedded_texts == []
+
+    # Admin: allowed for force_reembed=True
+    role_map[(WS_A, USER_ID)] = "admin"
+    admin_ok = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert admin_ok.status_code == 200
+    assert admin_ok.json()["updated"] == 1
+
+
+def test_backfill_multi_batch_cursor_pagination_and_invalid_cursor(
+    client_with_ingestion: Any,
+) -> None:
+    client, _store, embedder, _gh, _role_map = client_with_ingestion
+    rows = [
+        "external_id,title,body,created_at",
+        "c-1,Alpha,Body 1,2026-11-01T00:00:00Z",
+        "c-2,Beta,Body 2,2026-11-02T00:00:00Z",
+        "c-3,Gamma,Body 3,2026-11-03T00:00:00Z",
+        "c-4,Delta,Body 4,2026-11-04T00:00:00Z",
+        "c-5,Epsilon,Body 5,2026-11-05T00:00:00Z",
+    ]
+    up = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Cursor CSV"},
+        files={"file": ("cursor.csv", "\n".join(rows).encode("utf-8"), "text/csv")},
+    )
+    assert up.status_code == 201
+    embedder.embedded_texts.clear()
+
+    # Invalid cursor fails fast with 422 before any embedding call
+    bad = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 2, "force_reembed": True, "cursor": "not-a-valid-cursor"},
+    )
+    assert bad.status_code == 422
+    assert bad.json()["detail"]["code"] == "INVALID_BACKFILL_CURSOR"
+    assert embedder.embedded_texts == []
+
+    # Paginate 5 records across 3 batches of limit=2 with zero duplicates or skips
+    cursor: str | None = None
+    batches: list[int] = []
+    for _ in range(5):
+        payload: dict[str, Any] = {"limit": 2, "force_reembed": True}
+        if cursor is not None:
+            payload["cursor"] = cursor
+        resp = client.post(
+            f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+            headers={"Authorization": "Bearer valid-token"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        batches.append(data["updated"])
+        cursor = data["next_cursor"]
+        if cursor is None:
+            break
+
+    assert batches == [2, 2, 1]
+    assert cursor is None
+    assert embedder.embedded_texts == [
+        "title: Alpha | text: Body 1",
+        "title: Beta | text: Body 2",
+        "title: Gamma | text: Body 3",
+        "title: Delta | text: Body 4",
+        "title: Epsilon | text: Body 5",
+    ]
+
+
+def test_backfill_enforces_workspace_budget_and_preserves_existing_vectors_on_failure(
+    client_with_ingestion: Any,
+) -> None:
+    from app.integrations.embeddings.gemini_embedding import EmbeddingAdapterError
+
+    client, store, embedder, _gh, _role_map = client_with_ingestion
+    gov_store = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov_store
+
+    # Seed 1 record with a known distinct existing vector
+    csv_body = b"external_id,title,body\nvec-1,Keep me,Existing valid vector\n"
+    up = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Vector Preserve CSV"},
+        files={"file": ("preserve.csv", csv_body, "text/csv")},
+    )
+    assert up.status_code == 201
+    original_key = next(iter(store._feedback))
+    original_vector = [0.25] * 1536
+    store._feedback[original_key] = store._feedback[original_key].model_copy(
+        update={"embedding": list(original_vector)}
+    )
+    embedder.embedded_texts.clear()
+
+    # 1. Exhausted workspace budget -> 429 BUDGET_EXCEEDED with zero embedding calls
+    gov_store.upsert_budget(
+        workspace_id=WS_A,
+        updated_by=USER_ID,
+        monthly_run_limit=0,
+    )
+    blocked = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert blocked.status_code == 429, blocked.text
+    assert blocked.json()["detail"]["code"] == "BUDGET_EXCEEDED"
+    assert embedder.embedded_texts == []
+    assert store._feedback[original_key].embedding == original_vector
+
+    # 2. Restore budget, inject failing embedder -> existing valid vector preserved & budget released
+    gov_store.upsert_budget(
+        workspace_id=WS_A,
+        updated_by=USER_ID,
+        monthly_run_limit=10,
+    )
+
+    class _BoomEmbedder:
+        @property
+        def model_id(self) -> str:
+            return "gemini-embedding-2"
+
+        @property
+        def dimensions(self) -> int:
+            return 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            raise EmbeddingAdapterError(
+                "Gemini embedding call failed for model 'gemini-embedding-2' "
+                "[service_error, HTTP 503, UNAVAILABLE]: ServerError",
+                error_category="service_error",
+                http_status=503,
+            )
+
+        def embed_query(self, text: str) -> list[float]:
+            raise EmbeddingAdapterError("unavailable")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: _BoomEmbedder()
+    failed = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert failed.status_code == 200
+    assert failed.json()["updated"] == 0
+    assert "service_error" in (failed.json()["warning"] or "")
+    # Existing valid vector MUST remain intact
+    assert store._feedback[original_key].embedding == original_vector
+    # Provider request reached Gemini (HTTP 503) -> conservative usage reconciled, not zeroed
+    status_after_fail = gov_store.get_budget_status(workspace_id=WS_A)
+    assert status_after_fail.usage.runs_used == 1
+    assert status_after_fail.usage.runs_reserved == 0
+    assert status_after_fail.usage.tokens_used >= 1
+
+
+def test_backfill_blocks_concurrent_workspace_execution_with_409(
+    client_with_ingestion: Any,
+) -> None:
+    import threading
+
+    client, _store, _embedder, _gh, _role_map = client_with_ingestion
+    csv_body = b"external_id,title,body\nconc-1,Race check,Prevent duplicate external calls\n"
+    up = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Concurrency CSV"},
+        files={"file": ("conc.csv", csv_body, "text/csv")},
+    )
+    assert up.status_code == 201
+
+    entered = threading.Event()
+    release = threading.Event()
+    call_count = {"count": 0}
+
+    class _SlowEmbedder:
+        @property
+        def model_id(self) -> str:
+            return "gemini-embedding-2"
+
+        @property
+        def dimensions(self) -> int:
+            return 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            call_count["count"] += 1
+            entered.set()
+            release.wait(timeout=5.0)
+            return [[0.02] * 1536 for _ in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [0.02] * 1536
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: _SlowEmbedder()
+
+    first_result: dict[str, Any] = {}
+
+    def _run_first() -> None:
+        resp = client.post(
+            f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+            headers={"Authorization": "Bearer valid-token"},
+            json={"limit": 10, "force_reembed": True},
+        )
+        first_result["status_code"] = resp.status_code
+        first_result["body"] = resp.json()
+
+    worker = threading.Thread(target=_run_first)
+    worker.start()
+    assert entered.wait(timeout=5.0), "First backfill did not reach embed_documents"
+
+    # Second concurrent request on the same workspace MUST fail fast with 409
+    second_resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    release.set()
+    worker.join(timeout=5.0)
+
+    assert first_result["status_code"] == 200
+    assert first_result["body"]["updated"] == 1
+    assert second_resp.status_code == 409, second_resp.text
+    assert second_resp.json()["detail"]["code"] == "BACKFILL_IN_PROGRESS"
+    # External embedding API called ONLY ONCE across both concurrent requests
+    assert call_count["count"] == 1
+
+
+def test_backfill_partial_batch_budget_accounting_all_five_scenarios(
+    client_with_ingestion: Any,
+) -> None:
+    """Verify conservative budget accounting across pre-API, first-call, partial-batch, retry, and success."""
+    from app.integrations.embeddings.gemini_embedding import (
+        DEFAULT_GEMINI_EMBEDDING_DIMS,
+        EmbeddingConfigError,
+        EmbeddingSettings,
+        GeminiEmbeddingAdapter,
+    )
+
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+    rows = [
+        "external_id,title,body",
+        "pb-1,Batch 1 Row 1,Enterprise export timeout on dashboard rollup",
+        "pb-2,Batch 1 Row 2,Slow analytics query on large workspace",
+        "pb-3,Batch 2 Row 1,Intermittent 504 on bulk task sync",
+        "pb-4,Batch 2 Row 2,Search filter hangs on 10k tasks",
+    ]
+    up = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Partial Batch CSV"},
+        files={"file": ("pb.csv", "\n".join(rows).encode("utf-8"), "text/csv")},
+    )
+    assert up.status_code == 201
+    saved_vectors = {k: list(v.embedding or []) for k, v in store._feedback.items()}
+    settings = EmbeddingSettings(_env_file=None)  # type: ignore[call-arg]
+
+    class _FakeEmbeddingItem:
+        def __init__(self, values: list[float]) -> None:
+            self.values = values
+
+    class _FakeResponse:
+        def __init__(self, count: int) -> None:
+            base = [1.0] + [0.0] * (DEFAULT_GEMINI_EMBEDDING_DIMS - 1)
+            self.embeddings = [_FakeEmbeddingItem(base) for _ in range(count)]
+
+    # 1. Failure BEFORE any API request (EmbeddingConfigError) -> reservation released (0 usage)
+    gov1 = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov1
+
+    class _PreApiConfigFail:
+        @property
+        def model_id(self) -> str:
+            return "gemini-embedding-2"
+
+        @property
+        def dimensions(self) -> int:
+            return 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            raise EmbeddingConfigError("Missing local config before API call")
+
+        def embed_query(self, text: str) -> list[float]:
+            raise EmbeddingConfigError("Missing local config")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: _PreApiConfigFail()
+    r1 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["updated"] == 0
+    assert r1.json()["api_attempts"] == 0
+    assert gov1.get_budget_status(workspace_id=WS_A).usage.runs_used == 0
+    assert gov1.get_budget_status(workspace_id=WS_A).usage.tokens_used == 0
+    assert {k: v.embedding for k, v in store._feedback.items()} == saved_vectors
+
+    # 2. First API request failure (HTTP 400) -> 1 attempt reconciled, existing vectors preserved
+    gov2 = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov2
+
+    class _Err400(RuntimeError):
+        code = 400
+        status = "INVALID_ARGUMENT"
+
+    class _FirstFailClient:
+        class models:
+            @staticmethod
+            def embed_content(*, model: str, contents: list[Any], config: Any) -> Any:
+                raise _Err400("400 INVALID_ARGUMENT")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: (
+        GeminiEmbeddingAdapter(
+            settings=settings,
+            client=_FirstFailClient(),
+            batch_size=2,
+            max_rate_limit_retries=0,
+        )
+    )
+    r2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["updated"] == 0
+    assert b2["api_batches_executed"] == 0
+    assert b2["api_attempts"] == 1
+    assert b2["retries_executed"] == 0
+    assert b2["estimated_tokens"] >= 1
+    u2 = gov2.get_budget_status(workspace_id=WS_A).usage
+    assert u2.runs_used == 1
+    assert u2.tokens_used == b2["estimated_tokens"]
+    assert {k: v.embedding for k, v in store._feedback.items()} == saved_vectors
+
+    # 3. Successful Batch 1 (2 items) followed by failed Batch 2 (HTTP 503) -> accounts for both batches, preserves vectors
+    gov3 = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov3
+    b3_calls = {"n": 0}
+
+    class _Err503(RuntimeError):
+        code = 503
+        status = "UNAVAILABLE"
+
+    class _PartialFailClient:
+        class models:
+            @staticmethod
+            def embed_content(*, model: str, contents: list[Any], config: Any) -> Any:
+                b3_calls["n"] += 1
+                if b3_calls["n"] == 1:
+                    return _FakeResponse(len(contents))
+                raise _Err503("503 UNAVAILABLE")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: (
+        GeminiEmbeddingAdapter(
+            settings=settings,
+            client=_PartialFailClient(),
+            batch_size=2,
+            max_rate_limit_retries=0,
+        )
+    )
+    r3 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert r3.status_code == 200
+    b3 = r3.json()
+    assert b3["updated"] == 0
+    assert b3["api_batches_executed"] == 1
+    assert b3["api_attempts"] == 2
+    assert b3["retries_executed"] == 0
+    assert b3["estimated_tokens"] > b2["estimated_tokens"]
+    u3 = gov3.get_budget_status(workspace_id=WS_A).usage
+    assert u3.runs_used == 1
+    assert u3.tokens_used == b3["estimated_tokens"]
+    assert {k: v.embedding for k, v in store._feedback.items()} == saved_vectors
+
+    # 4. Retry consumption (429 twice exhausting 1 retry) -> accounts for both attempts + 1 retry
+    gov4 = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov4
+
+    class _Err429(RuntimeError):
+        code = 429
+        status = "RESOURCE_EXHAUSTED"
+
+    class _RetryFailClient:
+        class models:
+            @staticmethod
+            def embed_content(*, model: str, contents: list[Any], config: Any) -> Any:
+                raise _Err429("429 RESOURCE_EXHAUSTED")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: (
+        GeminiEmbeddingAdapter(
+            settings=settings,
+            client=_RetryFailClient(),
+            batch_size=2,
+            max_rate_limit_retries=1,
+            sleep_fn=lambda _s: None,
+        )
+    )
+    r4 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert r4.status_code == 200
+    b4 = r4.json()
+    assert b4["updated"] == 0
+    assert b4["api_attempts"] == 2
+    assert b4["retries_executed"] == 1
+    assert b4["estimated_tokens"] > b2["estimated_tokens"]
+    assert gov4.get_budget_status(workspace_id=WS_A).usage.tokens_used == b4["estimated_tokens"]
+
+    # 5. Successful complete execution (2 batches with 1 transient 429 retry) -> all 4 updated + full accounting
+    gov5 = InMemoryGovernanceStore()
+    app.dependency_overrides[v1_routes.get_governance_store] = lambda: gov5
+    b5_calls = {"n": 0}
+
+    class _TransientRetrySuccessClient:
+        class models:
+            @staticmethod
+            def embed_content(*, model: str, contents: list[Any], config: Any) -> Any:
+                b5_calls["n"] += 1
+                if b5_calls["n"] == 2:
+                    raise _Err429("429 RESOURCE_EXHAUSTED")
+                return _FakeResponse(len(contents))
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = lambda: (
+        GeminiEmbeddingAdapter(
+            settings=settings,
+            client=_TransientRetrySuccessClient(),
+            batch_size=2,
+            max_rate_limit_retries=1,
+            sleep_fn=lambda _s: None,
+        )
+    )
+    r5 = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert r5.status_code == 200
+    b5 = r5.json()
+    assert b5["updated"] == 4
+    assert b5["api_batches_executed"] == 2
+    assert b5["api_attempts"] == 3
+    assert b5["retries_executed"] == 1
+    assert gov5.get_budget_status(workspace_id=WS_A).usage.runs_used == 1
+    assert gov5.get_budget_status(workspace_id=WS_A).usage.tokens_used == b5["estimated_tokens"]

@@ -36,6 +36,7 @@ from app.api.v1.schemas import (
     DiscoverOpportunitiesResponse,
     EditApprovalRequest,
     EditApprovalResponse,
+    EmbeddingBackfillRequest,
     EvaluationsSummaryResponse,
     FeedbackClustersResponse,
     FeedbackListResponse,
@@ -115,6 +116,8 @@ from app.db.governance import (
     apply_v4_github_execution_migration,
 )
 from app.db.ingestion import (
+    BackfillCursorError,
+    BackfillInProgressError,
     IngestionJobRecord,
     IngestionStore,
     PostgresIngestionStore,
@@ -193,10 +196,12 @@ from app.services.governance import (
 )
 from app.services.ingestion_service import (
     CsvPayloadError,
+    EmbeddingBackfillResult,
     GitHubFetchError,
     GitHubIssuesClient,
     GitHubRepoValidationError,
     HttpxGitHubIssuesClient,
+    backfill_workspace_embeddings,
     ingest_csv_feedback,
     ingest_github_issues,
 )
@@ -701,6 +706,55 @@ def sync_github_issues_source(
             detail={"code": "GITHUB_FETCH_FAILED", "message": str(exc)},
         ) from exc
     return IngestionRunResponse(source=source, job=job)
+
+
+@router.post(
+    "/workspaces/{workspace_id}/embeddings/backfill",
+    response_model=EmbeddingBackfillResult,
+    status_code=status.HTTP_200_OK,
+)
+def backfill_workspace_feedback_embeddings(
+    auth_ctx: Annotated[WorkspaceAuthContext, Depends(require_csv_upload_role)],
+    ingestion_store: Annotated[IngestionStore, Depends(get_ingestion_store)],
+    governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    embedding_adapter: Annotated[EmbeddingAdapter | None, Depends(get_optional_embedding_adapter)],
+    body: EmbeddingBackfillRequest | None = None,
+) -> EmbeddingBackfillResult:
+    """Bounded, idempotent, workspace-scoped embedding backfill for NULL (or all) feedback rows."""
+    req = body or EmbeddingBackfillRequest()
+    if req.force_reembed and auth_ctx.role not in BUDGET_ADMIN_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INSUFFICIENT_ROLE",
+                "message": "Only workspace admins may trigger force_reembed.",
+            },
+        )
+    try:
+        return backfill_workspace_embeddings(
+            store=ingestion_store,
+            workspace_id=auth_ctx.workspace_id,
+            embedding_adapter=embedding_adapter,
+            governance_store=governance_store,
+            limit=req.limit,
+            force_reembed=req.force_reembed,
+            cursor=req.cursor,
+        )
+    except BackfillCursorError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "INVALID_BACKFILL_CURSOR", "message": str(exc)},
+        ) from exc
+    except BackfillInProgressError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "BACKFILL_IN_PROGRESS", "message": str(exc)},
+        ) from exc
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "BUDGET_EXCEEDED", "message": str(exc)},
+        ) from exc
 
 
 @router.get("/workspaces/{workspace_id}/feedback", response_model=FeedbackListResponse)
