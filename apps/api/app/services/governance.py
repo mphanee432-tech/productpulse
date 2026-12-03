@@ -11,12 +11,16 @@ ActionType = Literal[
     "create_github_issue_draft",
     "create_jira_ticket_draft",
     "approve_roadmap_change",
+    "create_github_issue",
 ]
 ApprovalStatus = Literal[
     "pending",
     "approved",
     "rejected",
+    "executing",
     "executed",
+    "execution_failed",
+    "needs_reconciliation",
     "expired",
     "superseded",
 ]

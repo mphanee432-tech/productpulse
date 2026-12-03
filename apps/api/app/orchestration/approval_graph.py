@@ -139,8 +139,14 @@ def build_approval_graph(
                 "idempotency_key": state["idempotency_key"],
             }
         )
+        raw_status = str(result.get("status") or "executed")
+        final_status = (
+            raw_status
+            if raw_status in {"executed", "execution_failed", "needs_reconciliation"}
+            else "executed"
+        )
         return {
-            "status": "executed",
+            "status": final_status,
             "execution_result": result,
         }
 

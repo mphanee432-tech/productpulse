@@ -24,11 +24,15 @@ from app.services.governance import (
     ApprovalStateConflictError,
     ApprovalStatus,
     BudgetExceededError,
+    verify_payload_hash,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 V3_GOVERNANCE_MIGRATION_PATH = (
     REPO_ROOT / "supabase" / "migrations" / "0010_v3_approvals_and_budgets.sql"
+)
+V4_GITHUB_EXECUTION_MIGRATION_PATH = (
+    REPO_ROOT / "supabase" / "migrations" / "0012_v4_github_execution.sql"
 )
 
 
@@ -77,6 +81,9 @@ class ActionApprovalRecord(BaseModel):
     decided_by: str | None = None
     decision_rationale: str | None = None
     execution_result_json: dict[str, Any] | None = None
+    external_resource_id: str | None = None
+    external_resource_url: str | None = None
+    execution_error: str | None = None
     decided_at: str | None = None
     executed_at: str | None = None
     created_at: str
@@ -179,10 +186,40 @@ class GovernanceStore(Protocol):
         rationale: str | None,
     ) -> tuple[ActionApprovalRecord, ActionApprovalRecord] | None: ...
 
+    def reserve_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        expected_payload_hash: str,
+        decided_by: uuid.UUID,
+        decision_rationale: str | None,
+    ) -> ActionApprovalRecord | None: ...
+
+    def finalize_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        status: ApprovalStatus,
+        execution_result_json: dict[str, Any] | None,
+        external_resource_id: str | None = None,
+        external_resource_url: str | None = None,
+        execution_error: str | None = None,
+    ) -> ActionApprovalRecord | None: ...
+
 
 def apply_v3_governance_migration(database_url: str) -> None:
     """Apply `0010_v3_approvals_and_budgets.sql` idempotently via `psycopg.ClientCursor`."""
     sql = V3_GOVERNANCE_MIGRATION_PATH.read_text(encoding="utf-8")
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        with psycopg.ClientCursor(conn) as cur:
+            cur.execute(sql)
+
+
+def apply_v4_github_execution_migration(database_url: str) -> None:
+    """Apply `0012_v4_github_execution.sql` idempotently via `psycopg.ClientCursor`."""
+    sql = V4_GITHUB_EXECUTION_MIGRATION_PATH.read_text(encoding="utf-8")
     with psycopg.connect(database_url, autocommit=True) as conn:
         with psycopg.ClientCursor(conn) as cur:
             cur.execute(sql)
@@ -234,6 +271,15 @@ def _row_to_approval(row: dict[str, Any]) -> ActionApprovalRecord:
         if row.get("decision_rationale") is not None
         else None,
         execution_result_json=_as_dict(raw_exec) if raw_exec is not None else None,
+        external_resource_id=str(row["external_resource_id"])
+        if row.get("external_resource_id") is not None
+        else None,
+        external_resource_url=str(row["external_resource_url"])
+        if row.get("external_resource_url") is not None
+        else None,
+        execution_error=str(row["execution_error"])
+        if row.get("execution_error") is not None
+        else None,
         decided_at=_iso_opt(row.get("decided_at")),
         executed_at=_iso_opt(row.get("executed_at")),
         created_at=_iso(row["created_at"]),
@@ -545,7 +591,8 @@ class PostgresGovernanceStore:
                 RETURNING id, workspace_id, investigation_id, thread_id, action_type,
                           action_version, title, payload_json, payload_hash, status,
                           idempotency_key, requested_by, decided_by, decision_rationale,
-                          execution_result_json, decided_at, executed_at, created_at
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
                 """,
                 (
                     str(approval_id),
@@ -577,7 +624,8 @@ class PostgresGovernanceStore:
                 SELECT id, workspace_id, investigation_id, thread_id, action_type,
                        action_version, title, payload_json, payload_hash, status,
                        idempotency_key, requested_by, decided_by, decision_rationale,
-                       execution_result_json, decided_at, executed_at, created_at
+                       execution_result_json, external_resource_id, external_resource_url,
+                       execution_error, decided_at, executed_at, created_at
                 FROM public.action_approvals
                 WHERE workspace_id = %s::uuid AND id = %s::uuid
                 """,
@@ -610,7 +658,8 @@ class PostgresGovernanceStore:
                 RETURNING id, workspace_id, investigation_id, thread_id, action_type,
                           action_version, title, payload_json, payload_hash, status,
                           idempotency_key, requested_by, decided_by, decision_rationale,
-                          execution_result_json, decided_at, executed_at, created_at
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
                 """,
                 (
                     status,
@@ -647,7 +696,8 @@ class PostgresGovernanceStore:
                 SELECT id, workspace_id, investigation_id, thread_id, action_type,
                        action_version, title, payload_json, payload_hash, status,
                        idempotency_key, requested_by, decided_by, decision_rationale,
-                       execution_result_json, decided_at, executed_at, created_at
+                       execution_result_json, external_resource_id, external_resource_url,
+                       execution_error, decided_at, executed_at, created_at
                 FROM public.action_approvals
                 WHERE workspace_id = %s::uuid AND id = %s::uuid
                 FOR UPDATE
@@ -674,7 +724,8 @@ class PostgresGovernanceStore:
                 RETURNING id, workspace_id, investigation_id, thread_id, action_type,
                           action_version, title, payload_json, payload_hash, status,
                           idempotency_key, requested_by, decided_by, decision_rationale,
-                          execution_result_json, decided_at, executed_at, created_at
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
                 """,
                 (str(edited_by), rationale, ws_str, prev_str),
             )
@@ -697,7 +748,8 @@ class PostgresGovernanceStore:
                 RETURNING id, workspace_id, investigation_id, thread_id, action_type,
                           action_version, title, payload_json, payload_hash, status,
                           idempotency_key, requested_by, decided_by, decision_rationale,
-                          execution_result_json, decided_at, executed_at, created_at
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
                 """,
                 (
                     str(new_approval_id),
@@ -716,6 +768,109 @@ class PostgresGovernanceStore:
             new_row = cur.fetchone()
             assert new_row is not None
         return (_row_to_approval(dict(sup_row)), _row_to_approval(dict(new_row)))
+
+    def reserve_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        expected_payload_hash: str,
+        decided_by: uuid.UUID,
+        decision_rationale: str | None,
+    ) -> ActionApprovalRecord | None:
+        """Atomically lock and transition `pending -> executing` (prevents concurrent double-execution)."""
+        ws_str = str(workspace_id)
+        app_str = str(approval_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute(
+                """
+                SELECT id, workspace_id, investigation_id, thread_id, action_type,
+                       action_version, title, payload_json, payload_hash, status,
+                       idempotency_key, requested_by, decided_by, decision_rationale,
+                       execution_result_json, external_resource_id, external_resource_url,
+                       execution_error, decided_at, executed_at, created_at
+                FROM public.action_approvals
+                WHERE workspace_id = %s::uuid AND id = %s::uuid
+                FOR UPDATE
+                """,
+                (ws_str, app_str),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            existing = _row_to_approval(dict(row))
+            if existing.status != "pending":
+                raise ApprovalStateConflictError(
+                    f"Approval is already in state '{existing.status}' and cannot be executed."
+                )
+            verify_payload_hash(
+                expected_hash=existing.payload_hash,
+                provided_hash=expected_payload_hash,
+            )
+            cur.execute(
+                """
+                UPDATE public.action_approvals
+                SET status = 'executing',
+                    decided_by = %s::uuid,
+                    decision_rationale = %s,
+                    decided_at = now()
+                WHERE workspace_id = %s::uuid AND id = %s::uuid
+                RETURNING id, workspace_id, investigation_id, thread_id, action_type,
+                          action_version, title, payload_json, payload_hash, status,
+                          idempotency_key, requested_by, decided_by, decision_rationale,
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
+                """,
+                (str(decided_by), decision_rationale, ws_str, app_str),
+            )
+            updated = cur.fetchone()
+            assert updated is not None
+        return _row_to_approval(dict(updated))
+
+    def finalize_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        status: ApprovalStatus,
+        execution_result_json: dict[str, Any] | None,
+        external_resource_id: str | None = None,
+        external_resource_url: str | None = None,
+        execution_error: str | None = None,
+    ) -> ActionApprovalRecord | None:
+        """Persist final Tier-3 execution outcome (`executed` | `execution_failed` | `needs_reconciliation`)."""
+        ws_str = str(workspace_id)
+        app_str = str(approval_id)
+        with tenant_scoped_cursor(self._database_url, workspace_id=workspace_id) as cur:
+            cur.execute(
+                """
+                UPDATE public.action_approvals
+                SET status = %s,
+                    execution_result_json = %s::jsonb,
+                    external_resource_id = %s,
+                    external_resource_url = %s,
+                    execution_error = %s,
+                    executed_at = CASE WHEN %s = 'executed' THEN now() ELSE executed_at END
+                WHERE workspace_id = %s::uuid AND id = %s::uuid
+                RETURNING id, workspace_id, investigation_id, thread_id, action_type,
+                          action_version, title, payload_json, payload_hash, status,
+                          idempotency_key, requested_by, decided_by, decision_rationale,
+                          execution_result_json, external_resource_id, external_resource_url,
+                          execution_error, decided_at, executed_at, created_at
+                """,
+                (
+                    status,
+                    json.dumps(execution_result_json) if execution_result_json is not None else None,
+                    external_resource_id,
+                    external_resource_url,
+                    execution_error,
+                    status,
+                    ws_str,
+                    app_str,
+                ),
+            )
+            row = cur.fetchone()
+        return _row_to_approval(dict(row)) if row is not None else None
 
 
 class InMemoryGovernanceStore:
@@ -1017,3 +1172,67 @@ class InMemoryGovernanceStore:
             self._approvals[prev_key] = superseded
             self._approvals[(ws_str, new_rec.id)] = new_rec
             return (superseded, new_rec)
+
+    def reserve_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        expected_payload_hash: str,
+        decided_by: uuid.UUID,
+        decision_rationale: str | None,
+    ) -> ActionApprovalRecord | None:
+        key = (str(workspace_id), str(approval_id))
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            existing = self._approvals.get(key)
+            if existing is None:
+                return None
+            if existing.status != "pending":
+                raise ApprovalStateConflictError(
+                    f"Approval is already in state '{existing.status}' and cannot be executed."
+                )
+            verify_payload_hash(
+                expected_hash=existing.payload_hash,
+                provided_hash=expected_payload_hash,
+            )
+            reserved = existing.model_copy(
+                update={
+                    "status": "executing",
+                    "decided_by": str(decided_by),
+                    "decision_rationale": decision_rationale,
+                    "decided_at": now_iso,
+                }
+            )
+            self._approvals[key] = reserved
+            return reserved
+
+    def finalize_approval_execution(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        approval_id: uuid.UUID,
+        status: ApprovalStatus,
+        execution_result_json: dict[str, Any] | None,
+        external_resource_id: str | None = None,
+        external_resource_url: str | None = None,
+        execution_error: str | None = None,
+    ) -> ActionApprovalRecord | None:
+        key = (str(workspace_id), str(approval_id))
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            existing = self._approvals.get(key)
+            if existing is None:
+                return None
+            updated = existing.model_copy(
+                update={
+                    "status": status,
+                    "execution_result_json": execution_result_json,
+                    "external_resource_id": external_resource_id,
+                    "external_resource_url": external_resource_url,
+                    "execution_error": execution_error,
+                    "executed_at": now_iso if status == "executed" else existing.executed_at,
+                }
+            )
+            self._approvals[key] = updated
+            return updated

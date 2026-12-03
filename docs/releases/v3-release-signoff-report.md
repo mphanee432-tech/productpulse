@@ -1,8 +1,8 @@
 # ProductPulse AI — V3 Release Sign-Off & Readiness Report
 
-- **Release:** **V3 — Governed AI Decision Platform** (`v3.0.0-rc1`)
-- **Date:** `2026-12-01`
-- **Status:** Engineering Complete (`V0`–`V3-S5` + V3 approval hardening verified offline; live `FR-100`, `FR-101`, `FR-102`, `FR-104` executed; **`HLG-01`–`HLG-04` Approved by Product Owner**); **Awaiting `POC-09` live cloud smoke-test, optional live `FR-103` model comparison, and formal V3 release sign-off**.
+- **Release:** **V3 — Governed AI Decision Platform** (`v3.0.0`)
+- **Date:** `2026-12-02`
+- **Status:** **V3 — Governed AI Decision Platform: Approved & Signed Off by Product Owner (2 Dec 2026)**, ready for `v3.0.0` tag — `POC-09` **Deployment-verified** (Vercel FE + Render BE live smoke test confirmed 2 Dec 2026, credential rotation complete), GitHub Actions **CI-verified** (`ProductPulse AI CI #3`, commit `7551c8b` on `main`, `47s`, `backend-ci` + `frontend-ci` green), live `FR-100`, `FR-101`, `FR-102`, `FR-104` executed, and **`HLG-01`–`HLG-04` Approved by Product Owner**.
 - **Canonical References:** [PRD](../product/prd.md) · [System Design](../architecture/systemdesig.md) · [ADR-001](../adr/001-llm-gateway-policy.md) · [ADR-002](../adr/002-hosting-and-deployment-split.md) · [V0 Technical Validation](../poc/v0-technical-validation-report.md) · [Progress Register](../progress.md)
 
 ---
@@ -11,10 +11,10 @@
 
 | Phase | Scope Delivered | Verification Status |
 |---|---|---|
-| **V0 — Technical Validation** | Harness → Loop → Graph reliability pass, POC-01–07/09/10/11, `FallbackModelAdapter`, `PostgresSaver`, `FORCE RLS`, TaskFlow S01 seed, Hybrid RAG, SSE streaming + replay, fail-open Langfuse, ADR-001 & ADR-002 | Complete (`POC-09` live cloud smoke-test pending) |
+| **V0 — Technical Validation** | Harness → Loop → Graph reliability pass, POC-01–07/09/10/11, `FallbackModelAdapter`, `PostgresSaver`, `FORCE RLS`, TaskFlow S01 seed, Hybrid RAG, SSE streaming + replay, fail-open Langfuse, ADR-001 & ADR-002 | Complete (`POC-09` **Deployment-verified** 2 Dec 2026) |
 | **V1 — Single-Agent Product Intelligence** | `M01` Workspaces, `M02` CSV/GitHub Ingestion, `M03` Customer Intelligence, `M04` Product Analytics, `M06` Investigation History & Evidence Inspector, Auth Resilience, RLS Pooler Reconnect Hardening, Causal Guardrail Upgrade, 50-case `FR-100` eval | Signed Off (`50/50` live `FR-100` passed; simple P95 latency noted below) |
 | **V2 — Multi-Agent Decision Intelligence** | `M07` Opportunity Discovery, `M08` Deterministic RICE Prioritization, `POC-08` / `M05` Competitive Research & 3rd parallel `market_agent`, `M11` Agent Control Center & Evaluations UI, live `FR-101` comparison | Signed Off (`30` live `FR-101` runs, `100%` groundedness & causal compliance) |
-| **V3 — Governed AI Decision Platform** | **V3-S1:** Agent #6 Critic + Agent #7 Product Artifact (`M09`) · **V3-S2:** LangGraph HITL Approval Interrupts (`POC-12`/`FR-094`), Investigation Resumption (`FR-058`), Atomic Workspace AI Budgets (`FR-007`) · **V3-S3:** `fixed_workflow` mode, `FR-102` 3-way eval, `FR-103` model comparison, `FR-104` regression + rubric judge · **V3-S4:** Semantic clustering (`FR-019`), trends (`FR-024`), JTBD (`FR-025`), OST (`FR-066`/`FR-067`), ICE/weighted scoring (`FR-073`), quarterly roadmaps (`FR-074`) · **V3-S5:** GitHub Actions CI + release & portfolio docs | Engineering Complete (offline `184 passed, 32 skipped`; live `FR-102` & `FR-104` executed; `FR-103` `pending_live_run`) |
+| **V3 — Governed AI Decision Platform** | **V3-S1:** Agent #6 Critic + Agent #7 Product Artifact (`M09`) · **V3-S2:** LangGraph HITL Approval Interrupts (`POC-12`/`FR-094`), Investigation Resumption (`FR-058`), Atomic Workspace AI Budgets (`FR-007`) · **V3-S3:** `fixed_workflow` mode, `FR-102` 3-way eval, `FR-103` model comparison, `FR-104` regression + rubric judge · **V3-S4:** Semantic clustering (`FR-019`), trends (`FR-024`), JTBD (`FR-025`), OST (`FR-066`/`FR-067`), ICE/weighted scoring (`FR-073`), quarterly roadmaps (`FR-074`) · **V3-S5:** GitHub Actions CI + release & portfolio docs + approval edit-versioning & CI hermeticity | **Approved & Signed Off by Product Owner (2 Dec 2026)** — CI-verified (`ProductPulse AI CI #3`, `7551c8b`, `47s`, `186 passed, 32 skipped`), `POC-09` Deployment-verified, live `FR-102` & `FR-104` executed (`FR-103` `pending_live_run`) |
 
 ---
 
@@ -85,9 +85,10 @@ All figures below are read directly from persisted artifacts in `docs/evals/` an
 - **Overall Status:** **PASS** (all 3 deterministic gates passed at `100.00%`: Task Success `>= 95.0%`, Groundedness `>= 95.0%`, Causal/Provenance `== 100.0%`).
 - **Independent Rubric Judge (`5` cases):** Mean Composite `0.0600` (Faithfulness `0.1000`, Relevancy `0.0400`, Coverage `0.0000`, Uncertainty `0.1000`), with `can_override_deterministic_gates = False` enforced. Judge prompt/rubric calibration on `gemini-3.5-flash-lite` is logged in the Technical Debt Register below.
 
-### 3.5 Unexecuted Live Runs (Honest Pending States)
-- **`FR-103` Multi-Model Comparison (`docs/evals/v3-fr103-model-comparison.json`):** **`pending_live_run`** (harness implemented and unit-tested; not yet executed live).
-- **`POC-09` Cloud Deployment Live Smoke-Test (Vercel + Render):** **`pending_smoke_test`** (services deployed; final live `POST /api/v1/demo/seed` to apply migrations `0009`–`0011` and end-to-end smoke check pending push to `main`).
+### 3.5 Deployment, CI & Remaining Optional Runs
+- **`POC-09` Cloud Deployment Live Smoke-Test (Vercel FE + Render BE):** **Deployment-verified** (live Vercel → Render smoke test confirmed and credential rotation completed by Product Owner on `2026-12-02`).
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** **CI-verified** (`ProductPulse AI CI #3`, commit `7551c8b` on `main`, `47s`, `backend-ci` + `frontend-ci` green).
+- **`FR-103` Multi-Model Comparison (`docs/evals/v3-fr103-model-comparison.json`):** **`pending_live_run`** (harness implemented and unit-tested; optional live multi-provider run deferred).
 
 ---
 
@@ -101,7 +102,7 @@ All figures below are read directly from persisted artifacts in `docs/evals/` an
 | **Loop** | Bounded synthesis retries, LLM call cap, 60s deadline (`HLG-03`) & 3-exit router | `test_loop_optimisation_unit.py` + `ValidationFeedback` quoting exact offending phrases | **PASS** |
 | **Loop** | Human-in-the-loop approval interrupt bound to canonical SHA-256 `payload_hash` | `approval_graph.py` + `test_v3_hitl_and_budgets_unit.py` (`409` tamper guard) | **PASS** |
 | **Graph** | Comparable `single_agent`, `fixed_workflow`, `multi_agent` modes + SHA-256 frozen nodes | `test_graph_optimisation_unit.py` + live `FR-102` 3-way benchmark | **PASS** |
-| **CI/CD** | Automated offline backend & frontend CI with `permissions: contents: read` & zero secrets | `.github/workflows/ci.yml` (`ruff`, `mypy`, `pytest`, `tsc`, `next build`) | **PASS** |
+| **CI/CD** | Automated offline backend & frontend CI with `permissions: contents: read` & zero secrets | `.github/workflows/ci.yml` — **CI-verified** (`ProductPulse AI CI #3`, `7551c8b`, `47s`, `backend-ci` + `frontend-ci` green) | **PASS** |
 
 ---
 

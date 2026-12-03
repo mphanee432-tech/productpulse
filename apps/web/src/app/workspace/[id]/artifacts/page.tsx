@@ -22,6 +22,7 @@ import { useState, type FormEvent } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { useWorkspace } from "@/components/workspace-shell";
 import {
+  createWorkspaceApprovalApi,
   fetchWorkspaceArtifacts,
   fetchWorkspaceOpportunities,
   generateWorkspaceArtifactApi,
@@ -65,6 +66,14 @@ export default function ProductArtifactsPage() {
   const [editTitle, setEditTitle] = useState<string>("");
   const [editMarkdown, setEditMarkdown] = useState<string>("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // V4-S1: Propose GitHub Issue from approved artifact
+  const [showGhForm, setShowGhForm] = useState<boolean>(false);
+  const [ghRepo, setGhRepo] = useState<string>("");
+  const [ghTitle, setGhTitle] = useState<string>("");
+  const [ghBody, setGhBody] = useState<string>("");
+  const [ghLabels, setGhLabels] = useState<string>("");
+  const [ghProposedId, setGhProposedId] = useState<string | null>(null);
 
   const oppsQuery = useQuery({
     queryKey: ["opportunities", workspaceId, "all"],
@@ -114,6 +123,32 @@ export default function ProductArtifactsPage() {
       setSelectedId(created.id);
       setIsEditing(false);
       void queryClient.invalidateQueries({ queryKey: ["artifacts", workspaceId] });
+    },
+  });
+
+  const proposeGithubMutation = useMutation({
+    mutationFn: () =>
+      createWorkspaceApprovalApi(
+        workspaceId,
+        {
+          action_type: "create_github_issue",
+          title: ghTitle.trim(),
+          payload_json: {
+            target_repo: ghRepo.trim(),
+            title: ghTitle.trim(),
+            body: ghBody.trim(),
+            labels: ghLabels
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          },
+        },
+        accessToken ?? "",
+      ),
+    onSuccess: (created) => {
+      setGhProposedId(created.id);
+      setShowGhForm(false);
+      void queryClient.invalidateQueries({ queryKey: ["workspace-approvals", workspaceId] });
     },
   });
 
@@ -428,6 +463,108 @@ export default function ProductArtifactsPage() {
                         {new Date(activeArtifact.approved_at).toLocaleString()}
                       </p>
                     )}
+                    {ghProposedId && (
+                      <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                        GitHub Issue proposal queued for human approval.{" "}
+                        <Link
+                          href={`/workspace/${workspaceId}/agents`}
+                          className="font-semibold underline hover:text-emerald-700"
+                        >
+                          Review &amp; Approve in Agent Control Center →
+                        </Link>
+                      </div>
+                    )}
+                    {showGhForm && canMutate && activeArtifact.status === "approved" && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          proposeGithubMutation.mutate();
+                        }}
+                        className="mt-3 space-y-2.5 rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 text-xs"
+                      >
+                        <p className="font-semibold text-indigo-950">
+                          Propose Tier-3 GitHub Issue (requires approval on Agent Control Center)
+                        </p>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700">
+                              Allow-listed Target Repo (owner/repo) *
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={ghRepo}
+                              onChange={(e) => setGhRepo(e.target.value)}
+                              placeholder="owner/productpulse-v4-sandbox"
+                              className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700">
+                              Labels (comma-separated)
+                            </label>
+                            <input
+                              type="text"
+                              value={ghLabels}
+                              onChange={(e) => setGhLabels(e.target.value)}
+                              placeholder="productpulse, prd"
+                              className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Issue Title *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            minLength={3}
+                            value={ghTitle}
+                            onChange={(e) => setGhTitle(e.target.value)}
+                            className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Issue Body (Markdown) *
+                          </label>
+                          <textarea
+                            required
+                            rows={4}
+                            value={ghBody}
+                            onChange={(e) => setGhBody(e.target.value)}
+                            className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                          />
+                        </div>
+                        {proposeGithubMutation.isError && (
+                          <p className="text-[11px] text-rose-700">
+                            {proposeGithubMutation.error instanceof Error
+                              ? proposeGithubMutation.error.message
+                              : "Failed to propose GitHub issue."}
+                          </p>
+                        )}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowGhForm(false)}
+                            className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={proposeGithubMutation.isPending}
+                            className="inline-flex items-center gap-1 rounded bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                          >
+                            {proposeGithubMutation.isPending && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            Queue for Approval
+                          </button>
+                        </div>
+                      </form>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -452,6 +589,21 @@ export default function ProductArtifactsPage() {
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                         Edit
+                      </button>
+                    )}
+
+                    {canMutate && activeArtifact.status === "approved" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGhProposedId(null);
+                          setGhTitle(activeArtifact.title);
+                          setGhBody(activeArtifact.content_markdown.slice(0, 4000));
+                          setShowGhForm((prev) => !prev);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                      >
+                        Propose GitHub Issue
                       </button>
                     )}
 

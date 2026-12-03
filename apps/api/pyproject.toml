@@ -39,6 +39,7 @@ addopts = "-ra"
 markers = [
     "live_llm: opt-in live LLM smoke tests (run with RUN_LIVE_LLM_TESTS=1 pytest -m live_llm)",
     "live_db: opt-in live Supabase/PostgreSQL POC tests (run with RUN_LIVE_DB_TESTS=1 pytest -m live_db)",
+    "live_github: opt-in live GitHub sandbox POC tests (run with RUN_LIVE_GITHUB_POC=1 pytest -m live_github)",
 ]
 
 [tool.ruff]

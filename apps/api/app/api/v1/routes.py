@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
+from pydantic import ValidationError
 
 from app.agents.jtbd import generate_jtbd_insights
 from app.agents.market_intelligence import analyze_competitor_snapshots
@@ -111,6 +112,7 @@ from app.db.governance import (
     PostgresGovernanceStore,
     WorkspaceBudgetStatus,
     apply_v3_governance_migration,
+    apply_v4_github_execution_migration,
 )
 from app.db.ingestion import (
     IngestionJobRecord,
@@ -208,6 +210,7 @@ from app.services.prioritization import (
 )
 from app.services.rice import RiceInput, RiceValidationError, calculate_rice
 from app.tools.contracts import ExecutionTraceSummary, LlmCallsTrace, ToolCallTrace
+from app.tools.github_execution import CreateGitHubIssuePayload, GitHubIssueExecutor
 from app.tools.governed_analytics import (
     DEFAULT_SYNTHETIC_LIMITATIONS,
     EvidenceItem,
@@ -956,6 +959,7 @@ def seed_demo_workspace(
     apply_v3_artifacts_migration(db_url)
     apply_v3_governance_migration(db_url)
     apply_v3_discovery_roadmap_migration(db_url)
+    apply_v4_github_execution_migration(db_url)
     ensure_demo_workspace_membership(
         db_url,
         workspace_id=DEMO_WORKSPACE_ID,
@@ -2051,6 +2055,55 @@ def list_workspace_approvals(
     )
 
 
+def get_github_issue_executor() -> GitHubIssueExecutor:
+    """Injectable Tier-3 GitHub issue executor dependency (overridable in offline tests)."""
+    return GitHubIssueExecutor()
+
+
+def _validate_github_issue_proposal(
+    payload_dict: dict[str, Any],
+    executor: GitHubIssueExecutor,
+) -> dict[str, Any]:
+    """Validate Tier-3 `create_github_issue` payload schema, enable flag, and repo allow-list."""
+    try:
+        validated = CreateGitHubIssuePayload.model_validate(payload_dict)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "INVALID_GITHUB_ISSUE_PAYLOAD",
+                "message": "Invalid create_github_issue payload.",
+                "errors": [
+                    {
+                        "loc": [str(part) for part in err.get("loc", ())],
+                        "msg": str(err.get("msg", "")),
+                    }
+                    for err in exc.errors()
+                ],
+            },
+        ) from exc
+
+    if not executor.settings.github_execution_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EXECUTION_DISABLED",
+                "message": "GitHub external execution is disabled (GITHUB_EXECUTION_ENABLED=false).",
+            },
+        )
+    if validated.target_repo.lower() not in executor.settings.allowed_repos:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "REPO_NOT_ALLOWED",
+                "message": (
+                    f"Target repository '{validated.target_repo}' is not in GITHUB_EXECUTION_ALLOWED_REPOS."
+                ),
+            },
+        )
+    return validated.model_dump()
+
+
 @router.post(
     "/workspaces/{workspace_id}/approvals",
     response_model=ActionApprovalRecord,
@@ -2064,6 +2117,7 @@ def propose_workspace_approval(
         Callable[[], contextlib.AbstractContextManager[Any]],
         Depends(get_approval_checkpointer_factory),
     ],
+    github_executor: Annotated[GitHubIssueExecutor, Depends(get_github_issue_executor)],
 ) -> ActionApprovalRecord:
     """Propose a governed action, persist immutable SHA-256 payload_hash, and pause via interrupt()."""
     inv_uuid: uuid.UUID | None = None
@@ -2079,6 +2133,8 @@ def propose_workspace_approval(
     approval_id = uuid.uuid4()
     thread_id = f"approval-{approval_id}"
     payload_dict: dict[str, Any] = dict(body.payload_json)
+    if body.action_type == "create_github_issue":
+        payload_dict = _validate_github_issue_proposal(payload_dict, github_executor)
     payload_hash = compute_payload_hash(payload_dict)
     idempotency_key = f"{auth_ctx.workspace_id}:{body.action_type}:{approval_id}"
 
@@ -2124,6 +2180,7 @@ def decide_workspace_approval(
         Callable[[], contextlib.AbstractContextManager[Any]],
         Depends(get_approval_checkpointer_factory),
     ],
+    github_executor: Annotated[GitHubIssueExecutor, Depends(get_github_issue_executor)],
 ) -> ActionApprovalRecord:
     """Verify immutable payload_hash, resume LangGraph thread via Command(resume=...), and persist."""
     existing = governance_store.get_approval(
@@ -2158,6 +2215,73 @@ def decide_workspace_approval(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "APPROVAL_PAYLOAD_MISMATCH", "message": str(exc)},
         ) from exc
+
+    # V4-S1 Tier-3 external GitHub issue execution with atomic `pending -> executing` lease
+    if existing.action_type == "create_github_issue" and body.decision == "approve":
+        try:
+            reserved = governance_store.reserve_approval_execution(
+                workspace_id=auth_ctx.workspace_id,
+                approval_id=approval_id,
+                expected_payload_hash=body.payload_hash,
+                decided_by=auth_ctx.user.user_id,
+                decision_rationale=body.rationale.strip() or None,
+            )
+        except ApprovalStateConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "APPROVAL_ALREADY_DECIDED", "message": str(exc)},
+            ) from exc
+        except ApprovalPayloadMismatchError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "APPROVAL_PAYLOAD_MISMATCH", "message": str(exc)},
+            ) from exc
+
+        if reserved is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": "APPROVAL_NOT_FOUND",
+                    "message": "Action approval not found in this workspace.",
+                },
+            )
+
+        with cp_factory() as checkpointer:
+            resumed_state = resume_approval_graph(
+                checkpointer=checkpointer,
+                thread_id=existing.thread_id,
+                decision="approve",
+                actor_user_id=str(auth_ctx.user.user_id),
+                actor_role=auth_ctx.role,
+                expected_payload_hash=body.payload_hash,
+                rationale=body.rationale,
+                executor=github_executor.as_approval_executor(),
+            )
+
+        exec_res: dict[str, Any] = dict(resumed_state.get("execution_result") or {})
+        raw_status = str(exec_res.get("status") or resumed_state.get("status") or "execution_failed")
+        final_tier3_status: ApprovalStatus = (
+            "executed"
+            if raw_status == "executed"
+            else "needs_reconciliation"
+            if raw_status == "needs_reconciliation"
+            else "execution_failed"
+        )
+        issue_num = exec_res.get("issue_number")
+        issue_url = exec_res.get("issue_url")
+        err_msg = exec_res.get("error_message")
+
+        finalized = governance_store.finalize_approval_execution(
+            workspace_id=auth_ctx.workspace_id,
+            approval_id=approval_id,
+            status=final_tier3_status,
+            execution_result_json=exec_res,
+            external_resource_id=str(issue_num) if issue_num is not None else None,
+            external_resource_url=str(issue_url) if issue_url is not None else None,
+            execution_error=str(err_msg) if err_msg is not None else None,
+        )
+        assert finalized is not None
+        return finalized
 
     with cp_factory() as checkpointer:
         resumed_state = resume_approval_graph(
@@ -2199,11 +2323,28 @@ def edit_workspace_approval(
         Callable[[], contextlib.AbstractContextManager[Any]],
         Depends(get_approval_checkpointer_factory),
     ],
+    github_executor: Annotated[GitHubIssueExecutor, Depends(get_github_issue_executor)],
 ) -> EditApprovalResponse:
     """FR-081/FR-094 (SD Part 6.2): Supersede a pending approval and create a new pending version."""
+    existing = governance_store.get_approval(
+        workspace_id=auth_ctx.workspace_id,
+        approval_id=approval_id,
+    )
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "APPROVAL_NOT_FOUND",
+                "message": "Action approval not found in this workspace.",
+            },
+        )
+
+    payload_dict: dict[str, Any] = dict(body.payload_json)
+    if existing.action_type == "create_github_issue":
+        payload_dict = _validate_github_issue_proposal(payload_dict, github_executor)
+
     new_approval_id = uuid.uuid4()
     new_thread_id = f"approval-{new_approval_id}"
-    payload_dict: dict[str, Any] = dict(body.payload_json)
     new_payload_hash = compute_payload_hash(payload_dict)
     new_idempotency_key = f"{auth_ctx.workspace_id}:edit:{new_approval_id}"
 

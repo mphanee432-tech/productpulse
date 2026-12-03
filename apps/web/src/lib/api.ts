@@ -1677,13 +1677,17 @@ export interface UpdateWorkspaceBudgetPayload {
 export type GovernanceActionType =
   | "create_github_issue_draft"
   | "create_jira_ticket_draft"
-  | "approve_roadmap_change";
+  | "approve_roadmap_change"
+  | "create_github_issue";
 
 export type ApprovalStatus =
   | "pending"
   | "approved"
   | "rejected"
+  | "executing"
   | "executed"
+  | "execution_failed"
+  | "needs_reconciliation"
   | "expired"
   | "superseded";
 
@@ -1703,6 +1707,9 @@ export interface ActionApprovalRecord {
   decided_by: string | null;
   decision_rationale: string | null;
   execution_result_json: Record<string, unknown> | null;
+  external_resource_id: string | null;
+  external_resource_url: string | null;
+  execution_error: string | null;
   decided_at: string | null;
   executed_at: string | null;
   created_at: string;

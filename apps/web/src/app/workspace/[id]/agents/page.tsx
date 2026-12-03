@@ -89,6 +89,8 @@ export default function AgentControlCenterPage() {
   const [actionType, setActionType] = useState<GovernanceActionType>("create_github_issue_draft");
   const [actionTitle, setActionTitle] = useState<string>("");
   const [actionNotes, setActionNotes] = useState<string>("");
+  const [ghTargetRepo, setGhTargetRepo] = useState<string>("");
+  const [ghLabels, setGhLabels] = useState<string>("");
   const [rationaleById, setRationaleById] = useState<Record<string, string>>({});
 
   const approvalsQuery = useQuery({
@@ -100,22 +102,37 @@ export default function AgentControlCenterPage() {
   });
 
   const proposeMutation = useMutation({
-    mutationFn: () =>
-      createWorkspaceApprovalApi(
+    mutationFn: () => {
+      const payloadJson: Record<string, unknown> =
+        actionType === "create_github_issue"
+          ? {
+            target_repo: ghTargetRepo.trim(),
+            title: actionTitle.trim(),
+            body: actionNotes.trim() || actionTitle.trim(),
+            labels: ghLabels
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          }
+          : {
+            summary: actionNotes.trim() || actionTitle.trim(),
+            proposed_via: "control_center_ui",
+          };
+      return createWorkspaceApprovalApi(
         workspaceId,
         {
           action_type: actionType,
           title: actionTitle.trim(),
-          payload_json: {
-            summary: actionNotes.trim() || actionTitle.trim(),
-            proposed_via: "control_center_ui",
-          },
+          payload_json: payloadJson,
         },
         accessToken ?? "",
-      ),
+      );
+    },
     onSuccess: () => {
       setActionTitle("");
       setActionNotes("");
+      setGhTargetRepo("");
+      setGhLabels("");
       setShowProposeForm(false);
       void queryClient.invalidateQueries({ queryKey: ["workspace-approvals", workspaceId] });
     },
@@ -358,11 +375,10 @@ export default function AgentControlCenterPage() {
                   key={st}
                   type="button"
                   onClick={() => setStatusFilter(st)}
-                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                    statusFilter === st
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${statusFilter === st
                       ? "bg-indigo-600 text-white"
                       : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                  }`}
+                    }`}
                 >
                   {st === "all" ? "All" : st}
                 </button>
@@ -376,11 +392,10 @@ export default function AgentControlCenterPage() {
                   key={m}
                   type="button"
                   onClick={() => setModeFilter(m)}
-                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                    modeFilter === m
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${modeFilter === m
                       ? "bg-slate-900 text-white"
                       : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                  }`}
+                    }`}
                 >
                   {m === "all" ? "All Modes" : m}
                 </button>
@@ -411,11 +426,10 @@ export default function AgentControlCenterPage() {
                       key={run.id}
                       type="button"
                       onClick={() => setSelectedRunId(run.id)}
-                      className={`w-full rounded-xl border p-3.5 text-left transition ${
-                        isSelected
+                      className={`w-full rounded-xl border p-3.5 text-left transition ${isSelected
                           ? "border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-500"
                           : "border-slate-200 bg-white hover:border-slate-300"
-                      }`}
+                        }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <p className="line-clamp-2 text-xs font-semibold text-slate-900">
@@ -662,9 +676,10 @@ export default function AgentControlCenterPage() {
                 onChange={(e) => setActionType(e.target.value as GovernanceActionType)}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
               >
-                <option value="create_github_issue_draft">GitHub Issue Draft</option>
-                <option value="create_jira_ticket_draft">Jira Ticket Draft</option>
-                <option value="approve_roadmap_change">Approve Roadmap Change</option>
+                <option value="create_github_issue_draft">GitHub Issue Draft (Dry-Run)</option>
+                <option value="create_github_issue">GitHub Issue (Live Tier 3)</option>
+                <option value="create_jira_ticket_draft">Jira Ticket Draft (Dry-Run)</option>
+                <option value="approve_roadmap_change">Approve Roadmap Change (Dry-Run)</option>
               </select>
             </div>
             <div className="sm:col-span-4">
@@ -680,15 +695,51 @@ export default function AgentControlCenterPage() {
               />
             </div>
             <div className="sm:col-span-4">
-              <label className="block text-xs font-medium text-slate-700">Payload Summary</label>
+              <label className="block text-xs font-medium text-slate-700">
+                {actionType === "create_github_issue" ? "Issue Body *" : "Payload Summary"}
+              </label>
               <input
                 type="text"
+                required={actionType === "create_github_issue"}
                 value={actionNotes}
                 onChange={(e) => setActionNotes(e.target.value)}
-                placeholder="Scope & justification"
+                placeholder={
+                  actionType === "create_github_issue"
+                    ? "Evidence-backed GitHub issue description"
+                    : "Scope & justification"
+                }
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
               />
             </div>
+            {actionType === "create_github_issue" && (
+              <>
+                <div className="sm:col-span-6">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Target Repo (allow-listed owner/repo) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={ghTargetRepo}
+                    onChange={(e) => setGhTargetRepo(e.target.value)}
+                    placeholder="e.g. owner/productpulse-v4-sandbox"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-6">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Labels (comma-separated, optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={ghLabels}
+                    onChange={(e) => setGhLabels(e.target.value)}
+                    placeholder="e.g. enterprise, productpulse"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              </>
+            )}
             <div className="flex justify-end sm:col-span-12">
               <button
                 type="submit"
@@ -725,6 +776,11 @@ export default function AgentControlCenterPage() {
                       <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                         {item.action_type} · v{item.action_version}
                       </span>
+                      {item.action_type === "create_github_issue" && (
+                        <span className="rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 text-[10px] font-semibold text-purple-800">
+                          Tier 3 External Action
+                        </span>
+                      )}
                     </div>
                     <p
                       className="mt-1 font-mono text-[10px] text-slate-500"
@@ -734,19 +790,41 @@ export default function AgentControlCenterPage() {
                     </p>
                   </div>
                   <span
-                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
-                      item.status === "executed"
+                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase ${item.status === "executed"
                         ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                        : item.status === "rejected"
+                        : item.status === "rejected" || item.status === "execution_failed"
                           ? "border-rose-200 bg-rose-50 text-rose-800"
-                          : item.status === "superseded"
-                            ? "border-slate-300 bg-slate-100 text-slate-600"
-                            : "border-amber-200 bg-amber-50 text-amber-800"
-                    }`}
+                          : item.status === "executing"
+                            ? "border-indigo-200 bg-indigo-50 text-indigo-800"
+                            : item.status === "needs_reconciliation"
+                              ? "border-orange-200 bg-orange-50 text-orange-800"
+                              : item.status === "superseded"
+                                ? "border-slate-300 bg-slate-100 text-slate-600"
+                                : "border-amber-200 bg-amber-50 text-amber-800"
+                      }`}
                   >
                     {item.status}
                   </span>
                 </div>
+
+                {item.external_resource_url && (
+                  <p className="mt-2">
+                    <a
+                      href={item.external_resource_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-indigo-700 underline hover:text-indigo-900"
+                    >
+                      GitHub Issue #{item.external_resource_id ?? "created"} ↗
+                    </a>
+                  </p>
+                )}
+
+                {item.execution_error && (
+                  <p className="mt-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                    <span className="font-semibold">Execution Error:</span> {item.execution_error}
+                  </p>
+                )}
 
                 {item.decision_rationale && (
                   <p className="mt-2 text-slate-600">
