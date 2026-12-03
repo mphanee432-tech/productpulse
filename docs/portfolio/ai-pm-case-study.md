@@ -1,6 +1,6 @@
 # ProductPulse AI — AI Product Management Case Study
 
-**Governed Multi-Agent Product Discovery & Decision Intelligence Platform (V3)**
+**Complete Governed Agentic Platform (V3 + Selective V4-S1 `FR-082`)**
 
 ---
 
@@ -39,8 +39,9 @@ flowchart TD
     GUARD -->|Pass / Bounded Exit| OUT["SSE Stream + Persisted Evidence Inspector"]
 
     OUT --> SCORE["Deterministic Prioritization ($0 LLM: RICE / ICE / Weighted)"]
-    SCORE --> HITL["LangGraph interrupt() Approval Gate (SHA-256 payload_hash)"]
-    HITL -->|PM / Admin Approve| AUDIT["Audited Dry-Run Execution & Decision Log"]
+    SCORE --> HITL["LangGraph interrupt() Approval Gate (SHA-256 payload_hash + Atomic Lease)"]
+    HITL -->|V3 Drafts| AUDIT["Audited Dry-Run Execution & Decision Log"]
+    HITL -->|V4-S1 Tier-3 Allow-Listed| GH["Governed GitHub Issue Execution (FR-082 + GET Reconciliation)"]
 ```
 
 - **Zero Provider Lock-In (`NFR-19`):** All LLM calls route through `FallbackModelAdapter` (`gemini` → `nvidia` → `openrouter` per [ADR-001](../adr/001-llm-gateway-policy.md)); AST guardrails forbid provider SDK imports inside `apps/api/app/orchestration/`.
@@ -55,8 +56,13 @@ flowchart TD
 - **Loop:** Bounded runtime caps (`HLG-03`: max `2` synthesis retries, max `8` LLM calls, `60s` deadline) with structured `ValidationFeedback` quoting exact offending phrases and a deterministic 3-exit router (`passed`, `same_failure_twice`, budget cap).
 - **Graph:** SHA-256 `input_hash` frozen-node caching prevents redundant specialist tool calls during synthesis retries or checkpoint resumption.
 
-### 3.2 Cost-of-Undo HITL Governance (`POC-12` / `FR-094`)
-Read-only tools run autonomously (`tier_1_read_only`). Any external-facing or state-mutating action proposal pauses inside LangGraph `interrupt()` and binds the approval request to a canonical SHA-256 `payload_hash`. Tampered payloads are rejected with `409 APPROVAL_PAYLOAD_MISMATCH`, and only `admin`/`pm` roles can approve or reject.
+### 3.2 Cost-of-Undo HITL Governance (`POC-12` / `FR-094` / `FR-082`)
+Read-only tools run autonomously (`tier_1_read_only`). Consequential proposals pause inside LangGraph `interrupt()` and bind to a canonical SHA-256 `payload_hash`. Tampered payloads fail with `409 APPROVAL_PAYLOAD_MISMATCH`, edits supersede the prior row (`superseded`) into `action_version + 1`, and only `admin`/`pm` roles can decide.
+
+In **V4-S1 (`FR-082`)**, ProductPulse AI closed the loop from approved product artifacts to **live Tier-3 GitHub Issue creation** without adding a new agent role or weakening Cost-of-Undo / RLS boundaries:
+- **Atomic Execution Lease:** `reserve_approval_execution()` locks and transitions `pending -> executing` (`FOR UPDATE`) before any outbound GitHub `POST`, blocking concurrent duplicate execution (`409`).
+- **Fail-Closed Production Design:** `GITHUB_EXECUTION_ENABLED=false` default on Render production, server-only `SecretStr` PAT (never persisted in state, DB, or logs), and strict single-repo allow-list (`403 REPO_NOT_ALLOWED`).
+- **Empirical Reliability Takeaway (Reconciliation Backoff):** Live sandbox testing (`CGAP-01` against `mphanee432-tech/productpulse-v4-sandbox`) revealed ~3–5s read-after-write propagation lag on GitHub's `GET /repos/{owner}/{repo}/issues` index. Widening read-only reconciliation backoff to `(1.0, 2.0, 4.0)` (`Cache-Control: no-cache`, 4 `GET`s, `0` blind duplicate `POST`s) resolved the lag (`1 passed in 4.40s`), and a live closed-loop UI smoke test created **GitHub Issue `#5`** with a verified clickable link on `/workspace/[id]/agents` (see [V4-S1 Sign-Off Report](../releases/v4-s1-signoff-report.md)).
 
 ### 3.3 Fail-Closed Multi-Tenant Security (`POC-05`)
 Every runtime SQL query runs inside `tenant_scoped_cursor` (`SET LOCAL ROLE productpulse_rls_poc` with `NOBYPASSRLS`, `SET TRANSACTION READ ONLY` on read paths, and parameterized `app.current_workspace_id`). Cross-workspace lookups fail closed with `404` or `403`.
@@ -83,4 +89,4 @@ All metrics below come directly from persisted live runs on Supabase + `gemini-3
 
 - **`$0` Portfolio Footprint:** Free-tier Supabase PostgreSQL (`pgvector`), free-tier Gemini AI Studio (`gemini-3.5-flash-lite` + `gemini-embedding-2`) with NVIDIA NIM / OpenRouter fallbacks, Vercel (`apps/web`), Render (`apps/api` per [ADR-002](../adr/002-hosting-and-deployment-split.md)), and deterministic `$0` Python engines for RICE/ICE/Weighted scoring, cosine clustering, and period trends.
 - **Upgrade Triggers:** Move to paid OpenRouter / dedicated Gemini tiers when free-tier RPM/P95 variance impacts SLA or when billed USD cost telemetry is required; move Render API to an always-on instance to eliminate cold starts.
-- **V4–V5 Roadmap:** Live Jira/GitHub external write execution (`FR-082`) gated by `POC-12` approvals, scheduled background connectors, engineering capacity scenario planning (`FR-075`), stronger calibrated judge models for `FR-104`, and Locust load testing.
+- **Intentionally Deferred Future Scope:** Remaining V4 SaaS operations (scheduled background jobs `FR-059`, Supabase Queues/`pgmq` workers, live Jira writes, workspace invites `FR-006`, capacity planning `FR-075`) and V5 items (Google ADK comparison `FR-105`, stronger calibrated judge for `FR-104`, pre-commercial Locust load testing).
