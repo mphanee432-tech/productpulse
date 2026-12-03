@@ -649,7 +649,9 @@ export default function AgentControlCenterPage() {
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
               LangGraph <code className="rounded bg-slate-100 px-1">interrupt()</code> pause/resume
-              gate bound to immutable SHA-256 payload hashes (audited dry-run execution in V3).
+              gate bound to immutable SHA-256 payload hashes — supports V3 audited dry-run drafts
+              and V4 governed Tier-3 GitHub issue execution (<code>FR-082</code> /{" "}
+              <code>FR-094</code>).
             </p>
           </div>
           {canDecideApprovals && (
@@ -807,18 +809,36 @@ export default function AgentControlCenterPage() {
                   </span>
                 </div>
 
-                {item.external_resource_url && (
-                  <p className="mt-2">
-                    <a
-                      href={item.external_resource_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-indigo-700 underline hover:text-indigo-900"
-                    >
-                      GitHub Issue #{item.external_resource_id ?? "created"} ↗
-                    </a>
-                  </p>
-                )}
+                {(() => {
+                  const fallbackUrl =
+                    typeof item.execution_result_json?.issue_url === "string"
+                      ? item.execution_result_json.issue_url
+                      : null;
+                  const candidateUrl = item.external_resource_url ?? fallbackUrl;
+                  const safeUrl =
+                    candidateUrl && candidateUrl.startsWith("https://") ? candidateUrl : null;
+                  const fallbackId =
+                    item.execution_result_json?.issue_number !== undefined &&
+                    item.execution_result_json?.issue_number !== null
+                      ? String(item.execution_result_json.issue_number)
+                      : null;
+                  const issueId = item.external_resource_id ?? fallbackId;
+                  if (!safeUrl) {
+                    return null;
+                  }
+                  return (
+                    <p className="mt-2">
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-indigo-700 underline hover:text-indigo-900"
+                      >
+                        GitHub Issue #{issueId ?? "created"} ↗
+                      </a>
+                    </p>
+                  );
+                })()}
 
                 {item.execution_error && (
                   <p className="mt-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">

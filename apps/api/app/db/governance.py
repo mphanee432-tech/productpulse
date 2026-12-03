@@ -253,6 +253,26 @@ def _workspace_lock_key(workspace_id: uuid.UUID) -> int:
 
 def _row_to_approval(row: dict[str, Any]) -> ActionApprovalRecord:
     raw_exec = row.get("execution_result_json")
+    exec_dict = _as_dict(raw_exec) if raw_exec is not None else None
+    ext_id = (
+        str(row["external_resource_id"])
+        if row.get("external_resource_id") is not None
+        else (
+            str(exec_dict["issue_number"])
+            if exec_dict is not None and exec_dict.get("issue_number") is not None
+            else None
+        )
+    )
+    raw_ext_url = (
+        str(row["external_resource_url"])
+        if row.get("external_resource_url") is not None
+        else (
+            str(exec_dict["issue_url"])
+            if exec_dict is not None and exec_dict.get("issue_url") is not None
+            else None
+        )
+    )
+    ext_url = raw_ext_url if raw_ext_url and raw_ext_url.startswith("https://") else None
     return ActionApprovalRecord(
         id=str(row["id"]),
         workspace_id=str(row["workspace_id"]),
@@ -270,13 +290,9 @@ def _row_to_approval(row: dict[str, Any]) -> ActionApprovalRecord:
         decision_rationale=str(row["decision_rationale"])
         if row.get("decision_rationale") is not None
         else None,
-        execution_result_json=_as_dict(raw_exec) if raw_exec is not None else None,
-        external_resource_id=str(row["external_resource_id"])
-        if row.get("external_resource_id") is not None
-        else None,
-        external_resource_url=str(row["external_resource_url"])
-        if row.get("external_resource_url") is not None
-        else None,
+        execution_result_json=exec_dict,
+        external_resource_id=ext_id,
+        external_resource_url=ext_url,
         execution_error=str(row["execution_error"])
         if row.get("execution_error") is not None
         else None,
@@ -550,7 +566,8 @@ class PostgresGovernanceStore:
             SELECT id, workspace_id, investigation_id, thread_id, action_type,
                    action_version, title, payload_json, payload_hash, status,
                    idempotency_key, requested_by, decided_by, decision_rationale,
-                   execution_result_json, decided_at, executed_at, created_at
+                   execution_result_json, external_resource_id, external_resource_url,
+                   execution_error, decided_at, executed_at, created_at
             FROM public.action_approvals
             WHERE {' AND '.join(where)}
             ORDER BY created_at DESC

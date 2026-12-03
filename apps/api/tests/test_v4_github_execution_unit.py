@@ -427,3 +427,91 @@ def test_timeout_reconciliation_and_401_redacted_execution_failed_outcomes() -> 
         assert b3["execution_error"] is not None
         assert FAKE_TOKEN not in b3["execution_error"]
         assert FAKE_TOKEN not in json.dumps(b3)
+
+
+def test_list_approvals_sql_selects_external_columns_and_legacy_row_fallback() -> None:
+    import inspect
+
+    from app.db.governance import PostgresGovernanceStore, _row_to_approval
+
+    # 1. PostgresGovernanceStore.list_approvals MUST select external_resource_id/url & execution_error
+    list_src = inspect.getsource(PostgresGovernanceStore.list_approvals)
+    assert "external_resource_id" in list_src
+    assert "external_resource_url" in list_src
+    assert "execution_error" in list_src
+
+    # 2. Legacy/already-executed row with null external_resource_* but execution_result_json resolves cleanly
+    legacy_row: dict[str, Any] = {
+        "id": str(uuid.uuid4()),
+        "workspace_id": str(WS_A),
+        "investigation_id": None,
+        "thread_id": "approval-legacy-5",
+        "action_type": "create_github_issue",
+        "action_version": 1,
+        "title": "Legacy Issue #5",
+        "payload_json": {"target_repo": SANDBOX_REPO, "title": "Legacy", "body": "Body"},
+        "payload_hash": "a" * 64,
+        "status": "executed",
+        "idempotency_key": "ws:gh:legacy-5",
+        "requested_by": str(USER_PM),
+        "decided_by": str(USER_ADMIN),
+        "decision_rationale": "Approved",
+        "execution_result_json": {
+            "status": "executed",
+            "issue_number": 5,
+            "issue_url": f"https://github.com/{SANDBOX_REPO}/issues/5",
+        },
+        "external_resource_id": None,
+        "external_resource_url": None,
+        "execution_error": None,
+        "decided_at": "2026-12-03T00:00:00+00:00",
+        "executed_at": "2026-12-03T00:00:01+00:00",
+        "created_at": "2026-12-03T00:00:00+00:00",
+    }
+    rec = _row_to_approval(legacy_row)
+    assert rec.external_resource_id == "5"
+    assert rec.external_resource_url == f"https://github.com/{SANDBOX_REPO}/issues/5"
+
+    # 3. End-to-end API: POST /decision AND subsequent GET /approvals both return external_resource_*
+    gov_store = InMemoryGovernanceStore()
+    saver = MemorySaver()
+    executor = _make_executor(enabled=True)
+    pm_client = _build_client(
+        role="pm", workspace_id=WS_A, gov_store=gov_store, saver=saver, executor=executor
+    )
+    admin_client = _build_client(
+        role="admin", workspace_id=WS_A, gov_store=gov_store, saver=saver, executor=executor
+    )
+    with respx.mock() as router:
+        router.post(f"https://api.github.com/repos/{SANDBOX_REPO}/issues").mock(
+            return_value=httpx.Response(
+                201,
+                json={"number": 5, "html_url": f"https://github.com/{SANDBOX_REPO}/issues/5"},
+            )
+        )
+        prop = pm_client.post(
+            f"/api/v1/workspaces/{WS_A}/approvals",
+            json={
+                "action_type": "create_github_issue",
+                "title": "Smoke Issue #5",
+                "payload_json": {
+                    "target_repo": SANDBOX_REPO,
+                    "title": "Smoke Issue #5",
+                    "body": "Live smoke test",
+                },
+            },
+        ).json()
+        dec = admin_client.post(
+            f"/api/v1/workspaces/{WS_A}/approvals/{prop['id']}/decision",
+            json={"decision": "approve", "payload_hash": prop["payload_hash"]},
+        )
+        assert dec.status_code == 200
+        assert dec.json()["external_resource_id"] == "5"
+        assert dec.json()["external_resource_url"] == f"https://github.com/{SANDBOX_REPO}/issues/5"
+
+        listed = admin_client.get(f"/api/v1/workspaces/{WS_A}/approvals")
+        assert listed.status_code == 200
+        items = listed.json()["items"]
+        assert len(items) == 1
+        assert items[0]["external_resource_id"] == "5"
+        assert items[0]["external_resource_url"] == f"https://github.com/{SANDBOX_REPO}/issues/5"
