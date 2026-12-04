@@ -19,6 +19,7 @@ import {
 import { useAuth } from "@/components/auth-provider";
 import { useWorkspace } from "@/components/workspace-shell";
 import {
+  type CsvUploadFormat,
   type DataProvenance,
   type IngestionJobRecord,
   type IngestionJobStatus,
@@ -34,6 +35,12 @@ const SAMPLE_CSV_CONTENT = [
   'fb-101,"SSO login timeout on Okta","Enterprise users experience 403 timeout during Okta SAML callback after 15 minutes.",auth,enterprise,negative,https://example.com/tickets/101',
   'fb-102,"Slow retention chart export","Exporting 90-day retention CSV takes over 25 seconds for large workspaces.",performance,enterprise,negative,https://example.com/tickets/102',
   'fb-103,"Love the investigation timeline","The new live SSE evidence timeline makes weekly product reviews much faster.",ux,mid_market,positive,https://example.com/tickets/103',
+].join("\n");
+
+const SAMPLE_GITHUB_CSV_CONTENT = [
+  "Number,Title,Body,State,Author,Labels,Created,URL,Repository",
+  '142,"Checkout webhook retries stall after timeout","Retries stop after first 504 response from billing gateway.",open,octocat,"bug, performance",2026-03-01T10:15:00Z,https://github.com/acme/web/issues/142,acme/web',
+  '143,"Support dark mode toggle on billing page","",closed,devuser,"enhancement, ux",2026-03-02T14:30:00Z,https://github.com/acme/web/issues/143,acme/web',
 ].join("\n");
 
 function provenanceBadge(provenance: DataProvenance) {
@@ -148,6 +155,8 @@ export default function WorkspaceSourcesPage() {
   const queryClient = useQueryClient();
 
   const [csvSourceName, setCsvSourceName] = useState("Customer Feedback CSV");
+  const [csvFormat, setCsvFormat] = useState<CsvUploadFormat>("standard");
+  const [csvRepository, setCsvRepository] = useState("");
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvResult, setCsvResult] = useState<IngestionRunResponse | null>(null);
 
@@ -177,7 +186,10 @@ export default function WorkspaceSourcesPage() {
     mutationFn: () => {
       if (!accessToken) throw new Error("Sign in required.");
       if (!csvFile) throw new Error("Select a .csv file to upload.");
-      return uploadCsvSource(workspaceId, accessToken, csvSourceName.trim(), csvFile);
+      return uploadCsvSource(workspaceId, accessToken, csvSourceName.trim(), csvFile, {
+        csvFormat,
+        repository: csvFormat === "github_issues" ? csvRepository.trim() || undefined : undefined,
+      });
     },
     onSuccess: (data) => {
       setCsvResult(data);
@@ -200,11 +212,17 @@ export default function WorkspaceSourcesPage() {
   });
 
   function handleDownloadSampleCsv() {
-    const blob = new Blob([SAMPLE_CSV_CONTENT], { type: "text/csv;charset=utf-8;" });
+    const content =
+      csvFormat === "github_issues" ? SAMPLE_GITHUB_CSV_CONTENT : SAMPLE_CSV_CONTENT;
+    const filename =
+      csvFormat === "github_issues"
+        ? "productpulse_sample_github_issues.csv"
+        : "productpulse_sample_feedback.csv";
+    const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "productpulse_sample_feedback.csv";
+    link.download = filename;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -249,8 +267,19 @@ export default function WorkspaceSourcesPage() {
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">CSV Feedback Upload</h2>
                 <p className="text-xs text-slate-500">
-                  UTF-8 CSV (max 1 MB, 500 rows). Required columns: <code>title</code>,{" "}
-                  <code>body</code>.
+                  {csvFormat === "github_issues" ? (
+                    <>
+                      UTF-8 CSV (max 1 MB, 500 rows). Required: <code>Number</code> (or GitHub{" "}
+                      <code>URL</code>), <code>Title</code>, <code>Created</code> (plus{" "}
+                      <code>Repository</code>, GitHub <code>URL</code>, or repository below).
+                      Title-only rows supported.
+                    </>
+                  ) : (
+                    <>
+                      UTF-8 CSV (max 1 MB, 500 rows). Required columns: <code>title</code>,{" "}
+                      <code>body</code>.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -282,6 +311,36 @@ export default function WorkspaceSourcesPage() {
               }}
             >
               <div>
+                <label className="block text-xs font-medium text-slate-700">CSV Format</label>
+                <div
+                  role="group"
+                  aria-label="CSV upload format"
+                  className="mt-1 grid grid-cols-2 gap-2"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setCsvFormat("standard")}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${csvFormat === "standard"
+                        ? "border-indigo-600 bg-indigo-50 text-indigo-700"
+                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                  >
+                    Standard Feedback CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCsvFormat("github_issues")}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${csvFormat === "github_issues"
+                        ? "border-indigo-600 bg-indigo-50 text-indigo-700"
+                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                  >
+                    GitHub Issues CSV
+                  </button>
+                </div>
+              </div>
+
+              <div>
                 <label className="block text-xs font-medium text-slate-700">Source Name</label>
                 <input
                   type="text"
@@ -291,9 +350,32 @@ export default function WorkspaceSourcesPage() {
                   value={csvSourceName}
                   onChange={(e) => setCsvSourceName(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
-                  placeholder="e.g., Q4 Enterprise Support Export"
+                  placeholder={
+                    csvFormat === "github_issues"
+                      ? "e.g., GitHub Issues Export (acme/web)"
+                      : "e.g., Q4 Enterprise Support Export"
+                  }
                 />
               </div>
+
+              {csvFormat === "github_issues" && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Repository <span className="font-normal text-slate-400">(optional owner/repo)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={csvRepository}
+                    onChange={(e) => setCsvRepository(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                    placeholder="e.g., owner/repo"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Used to scope issue IDs when CSV rows omit <code>Repository</code> and a GitHub{" "}
+                    <code>URL</code>.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-medium text-slate-700">CSV File</label>

@@ -456,15 +456,30 @@ export async function fetchIngestionJobs(
   return parseJsonOrThrow<IngestionJobListResponse>(response);
 }
 
+export type CsvUploadFormat = "standard" | "github_issues";
+
+export interface UploadCsvSourceOptions {
+  csvFormat?: CsvUploadFormat;
+  repository?: string;
+}
+
 export async function uploadCsvSource(
   workspaceId: string,
   accessToken: string,
   sourceName: string,
   file: File,
+  options?: UploadCsvSourceOptions,
 ): Promise<IngestionRunResponse> {
   const formData = new FormData();
   formData.append("source_name", sourceName);
   formData.append("file", file);
+  if (options?.csvFormat) {
+    formData.append("csv_format", options.csvFormat);
+  }
+  const trimmedRepo = options?.repository?.trim();
+  if (trimmedRepo) {
+    formData.append("repository", trimmedRepo);
+  }
 
   const response = await fetch(`${getApiBaseUrl()}/api/v1/workspaces/${workspaceId}/sources/csv`, {
     method: "POST",

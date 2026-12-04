@@ -1112,3 +1112,465 @@ def test_csv_upload_120_rows_imports_and_deduplicates_deterministically(
     assert job2["duplicate_count"] == 120
     assert job2["rejected_count"] == 0
     assert len(embedder.embedded_texts) == 120
+
+
+def test_migration_0013_adds_source_metadata_jsonb_idempotently() -> None:
+    migration_0013 = REPO_ROOT / "supabase" / "migrations" / "0013_v1_feedback_source_metadata.sql"
+    assert migration_0013.exists(), "0013_v1_feedback_source_metadata.sql must exist."
+    sql = migration_0013.read_text(encoding="utf-8")
+    assert "ALTER TABLE public.taskflow_support_tickets" in sql
+    assert "ADD COLUMN IF NOT EXISTS source_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;" in sql
+
+
+def test_github_csv_minimal_export_title_only_metadata_and_placeholder_excluded_from_embeddings(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, embedder, _gh, _role_map = client_with_ingestion
+    csv_body = (
+        b"Number,Title,State,Author,Labels,Created\n"
+        b'42,"Dashboard timeout on large cohorts",open,alice,"performance, high-priority",2026-11-10T09:30:00Z\n'
+        b'43,"Add CSV export to retention chart",closed,bob,"enhancement; ux",2026-11-11T14:00:00Z\n'
+    )
+
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "GitHub Export Minimal",
+            "csv_format": "github_issues",
+            "repository": "acme/taskflow-web",
+        },
+        files={"file": ("gh_minimal.csv", csv_body, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    job = resp.json()["job"]
+    assert job["status"] == "COMPLETED"
+    assert job["imported_count"] == 2
+    assert job["duplicate_count"] == 0
+    assert job["rejected_count"] == 0
+    assert job["errors"] == []
+
+    records = list(store._feedback.values())
+    assert len(records) == 2
+    by_ext = {r.external_id: r for r in records}
+    assert "gh:acme/taskflow-web#42" in by_ext
+    assert "gh:acme/taskflow-web#43" in by_ext
+
+    r42 = by_ext["gh:acme/taskflow-web#42"]
+    assert r42.category == "performance"
+    assert r42.severity == "unspecified"
+    assert r42.sentiment is None
+    assert r42.customer_segment is None
+    assert r42.source_metadata["format"] == "github_issues"
+    assert r42.source_metadata["repository"] == "acme/taskflow-web"
+    assert r42.source_metadata["issue_number"] == 42
+    assert r42.source_metadata["state"] == "open"
+    assert r42.source_metadata["labels"] == ["performance", "high-priority"]
+    assert r42.source_metadata["author"] == "alice"
+    assert r42.source_metadata["title_only"] is True
+    assert "created_at_missing" not in r42.source_metadata
+    assert r42.created_at.isoformat() == "2026-11-10T09:30:00+00:00"
+    assert r42.source_metadata["updated_at"] is None
+    assert r42.source_metadata["closed_at"] is None
+    # Generated placeholder MUST NOT be embedded and MUST NOT contain metadata blocks
+    assert "No issue description provided" in r42.body
+    assert "alice" not in r42.body
+    assert embedder.embedded_texts[0] == "title: none | text: Dashboard timeout on large cohorts"
+    assert "No issue description provided" not in embedder.embedded_texts[0]
+
+    r43 = by_ext["gh:acme/taskflow-web#43"]
+    assert r43.category == "feature_request"
+    assert r43.source_metadata["state"] == "closed"
+    assert r43.source_metadata["labels"] == ["enhancement", "ux"]
+
+
+def test_github_csv_full_export_case_insensitive_repo_scoped_dedup_and_clean_body(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, embedder, _gh, _role_map = client_with_ingestion
+    # Same issue number #42 across two different repositories MUST NOT collide
+    csv_body = (
+        b"number,TITLE,Description,state,labels,author,CreatedAt,UpdatedAt,ClosedAt,HTML_URL,Repository\n"
+        b'42,"Memory leak in worker","Worker RSS grows past 2GB during export.",open,bug,carol,2026-11-01T10:00:00Z,2026-11-02T12:00:00Z,,https://github.com/org-a/api/issues/42,org-a/api\n'
+        b'42,"Broken sidebar link","",closed,ux,dave,2026-11-03T10:00:00Z,2026-11-04T12:00:00Z,2026-11-05T15:00:00Z,https://github.com/org-b/web/issues/42,org-b/web\n'
+    )
+
+    resp1 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Multi-Repo GitHub Export", "csv_format": "github_issues"},
+        files={"file": ("gh_full.csv", csv_body, "text/csv")},
+    )
+    assert resp1.status_code == 201, resp1.text
+    job1 = resp1.json()["job"]
+    assert job1["status"] == "COMPLETED"
+    assert job1["imported_count"] == 2
+    assert job1["duplicate_count"] == 0
+
+    by_ext = {r.external_id: r for r in store._feedback.values()}
+    rec_a = by_ext["gh:org-a/api#42"]
+    rec_b = by_ext["gh:org-b/web#42"]
+    # Clean description without metadata pollution
+    assert rec_a.body == "Worker RSS grows past 2GB during export."
+    assert rec_a.source_url == "https://github.com/org-a/api/issues/42"
+    assert rec_a.source_metadata["title_only"] is False
+    assert rec_a.source_metadata["updated_at"] == "2026-11-02T12:00:00+00:00"
+    assert rec_a.source_metadata["closed_at"] is None
+    assert (
+        embedder.embedded_texts[0]
+        == "title: Memory leak in worker | text: Worker RSS grows past 2GB during export."
+    )
+
+    assert rec_b.source_metadata["title_only"] is True
+    assert rec_b.source_metadata["closed_at"] == "2026-11-05T15:00:00+00:00"
+    assert rec_b.source_url == "https://github.com/org-b/web/issues/42"
+
+    # Repeat upload deduplicates both rows with zero extra embedding calls
+    resp2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Multi-Repo GitHub Export", "csv_format": "github_issues"},
+        files={"file": ("gh_full.csv", csv_body, "text/csv")},
+    )
+    assert resp2.status_code == 201
+    assert resp2.json()["job"]["imported_count"] == 0
+    assert resp2.json()["job"]["duplicate_count"] == 2
+    assert len(embedder.embedded_texts) == 2
+
+
+def test_github_csv_rejects_missing_conflicting_repo_and_invalid_rows_and_preserves_fts_fallback(
+    client_with_ingestion: Any,
+) -> None:
+    from app.integrations.embeddings.gemini_embedding import EmbeddingAdapterError
+
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Invalid repository form value -> 422 INVALID_CSV
+    bad_repo_resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "Bad Repo",
+            "csv_format": "github_issues",
+            "repository": "https://evil.example/not-owner-repo",
+        },
+        files={"file": ("gh.csv", b"Number,Title\n1,Test\n", "text/csv")},
+    )
+    assert bad_repo_resp.status_code == 422
+    assert bad_repo_resp.json()["detail"]["code"] == "INVALID_CSV"
+
+    # 2. Row-level errors: missing repo identity, conflicting repo vs URL, bad number, bad date
+    mixed_csv = (
+        b"Number,Title,URL,Repository,Created\n"
+        b'10,"Missing repo row",,,2026-11-01T00:00:00Z\n'
+        b'11,"Conflicting repo row",https://github.com/org-a/repo1/issues/11,org-b/repo2,2026-11-01T00:00:00Z\n'
+        b'abc,"Bad issue number",https://github.com/org-a/repo1/issues/12,org-a/repo1,2026-11-01T00:00:00Z\n'
+        b'13,"Bad date row",https://github.com/org-a/repo1/issues/13,org-a/repo1,not-a-date\n'
+        b'14,"Valid issue from URL only",https://github.com/org-a/repo1/issues/14,,2026-11-01T00:00:00Z\n'
+    )
+
+    class _FailingEmbedder:
+        model_id = "gemini-embedding-2"
+        dimensions = 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            raise EmbeddingAdapterError(
+                "Gemini embedding call failed [quota_exhausted, HTTP 429]",
+                error_category="quota_exhausted",
+                http_status=429,
+            )
+
+        def embed_query(self, text: str) -> list[float]:
+            raise EmbeddingAdapterError("unavailable")
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = (
+        lambda: _FailingEmbedder()
+    )
+
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Mixed Validation GitHub CSV", "csv_format": "github_issues"},
+        files={"file": ("mixed.csv", mixed_csv, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    job = resp.json()["job"]
+    assert job["status"] == "PARTIAL"
+    assert job["imported_count"] == 1
+    assert job["rejected_count"] == 4
+    err_fields = {e["field"] for e in job["errors"]}
+    assert {"repository", "number", "created_at", "embedding"}.issubset(err_fields)
+    # Valid record retained with NULL embedding for FTS search
+    retained = list(store._feedback.values())
+    assert len(retained) == 1
+    assert retained[0].external_id == "gh:org-a/repo1#14"
+    assert retained[0].embedding is None
+
+
+def test_github_csv_flexible_aliases_whitespace_conflicts_and_url_derivation(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. All approved aliases + header whitespace + URL-derived repo & issue_number
+    alias_csv = (
+        b"  issue_number ,  subject  , description , status , tags , author , created_at , updated_at , closed_at , html_url , repo \n"
+        b'77,"SSO SAML failure","403 during Okta callback",OPEN,"bug, auth",erin,2026-11-01T10:00:00Z,2026-11-02T10:00:00Z,,https://github.com/Acme/Portal/issues/77,Acme/Portal\n'
+    )
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Alias GitHub CSV", "csv_format": "github_issues"},
+        files={"file": ("alias.csv", alias_csv, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["job"]["status"] == "COMPLETED"
+    assert resp.json()["job"]["imported_count"] == 1
+    rec = next(iter(store._feedback.values()))
+    assert rec.external_id == "gh:acme/portal#77"
+    assert rec.title == "SSO SAML failure"
+    assert rec.body == "403 during Okta callback"
+    assert rec.source_metadata["repository"] == "acme/portal"
+    assert rec.source_metadata["state"] == "open"
+    assert rec.source_metadata["labels"] == ["bug", "auth"]
+    assert rec.source_metadata["author"] == "erin"
+    assert rec.source_metadata["updated_at"] == "2026-11-02T10:00:00+00:00"
+    assert rec.source_metadata["closed_at"] is None
+
+    # 2. Derive BOTH issue_number AND repository from valid GitHub issue URL (no Number/Repository columns)
+    url_only_csv = (
+        b"Title,URL,Created\n"
+        b'"Derived from URL only",https://github.com/Org-X/App/issues/99,2026-11-05T08:00:00Z\n'
+    )
+    resp_url = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "URL Derived GitHub CSV", "csv_format": "github_issues"},
+        files={"file": ("url_only.csv", url_only_csv, "text/csv")},
+    )
+    assert resp_url.status_code == 201, resp_url.text
+    assert resp_url.json()["job"]["status"] == "COMPLETED"
+    assert resp_url.json()["job"]["imported_count"] == 1
+    by_ext = {r.external_id: r for r in store._feedback.values()}
+    assert "gh:org-x/app#99" in by_ext
+    rec_99 = by_ext["gh:org-x/app#99"]
+    assert rec_99.source_metadata["repository"] == "org-x/app"
+    assert rec_99.source_metadata["issue_number"] == 99
+    # Absent Labels column -> None (unknown), distinct from known empty []
+    assert rec_99.source_metadata["labels"] is None
+
+    # 3. Conflict between URL repo and form repository when row Repository column is absent
+    conflict_url_csv = (
+        b"Number,Title,URL,Created\n"
+        b'100,"Conflict URL vs form repo",https://github.com/org-a/repo-one/issues/100,2026-11-05T08:00:00Z\n'
+    )
+    resp_conflict = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "Conflict URL Form Repo",
+            "csv_format": "github_issues",
+            "repository": "org-b/repo-two",
+        },
+        files={"file": ("conflict.csv", conflict_url_csv, "text/csv")},
+    )
+    assert resp_conflict.status_code == 201, resp_conflict.text
+    assert resp_conflict.json()["job"]["status"] == "FAILED"
+    assert resp_conflict.json()["job"]["rejected_count"] == 1
+    assert resp_conflict.json()["job"]["errors"][0]["field"] == "repository"
+
+    # 4. Conflicting aliases in header row (Title + subject) -> FAILED header error
+    conflicting_headers_csv = b"Number,Title,subject\n1,First,Second\n"
+    resp_hdr = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "Conflicting Headers",
+            "csv_format": "github_issues",
+            "repository": "acme/web",
+        },
+        files={"file": ("bad_hdr.csv", conflicting_headers_csv, "text/csv")},
+    )
+    assert resp_hdr.status_code == 201, resp_hdr.text
+    hdr_job = resp_hdr.json()["job"]
+    assert hdr_job["status"] == "FAILED"
+    assert hdr_job["imported_count"] == 0
+    assert hdr_job["errors"][0]["field"] == "headers"
+    assert "Conflicting" in hdr_job["errors"][0]["message"]
+
+
+def test_standard_csv_regression_never_auto_switches_to_github_mode(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Omitting csv_format on a GitHub-style title-only CSV MUST fail standard validation
+    gh_csv = b"Number,Title,State,Author,Labels,Created\n1,Title only issue,open,alice,bug,2026-11-01T00:00:00Z\n"
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Default Standard Format"},
+        files={"file": ("gh_as_std.csv", gh_csv, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    job = resp.json()["job"]
+    assert job["status"] == "FAILED"
+    assert job["imported_count"] == 0
+    assert job["errors"][0]["field"] == "headers"
+    assert "body (or description)" in job["errors"][0]["message"]
+    assert len(store._feedback) == 0
+
+    # 2. Standard CSV missing title or missing body on rows remains invalid
+    std_invalid_rows = (
+        b"title,body\n"
+        b',Missing title body\n'
+        b'Missing body title,\n'
+        b'Valid title,Valid body\n'
+    )
+    resp2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Standard Validation Check"},
+        files={"file": ("std.csv", std_invalid_rows, "text/csv")},
+    )
+    assert resp2.status_code == 201, resp2.text
+    job2 = resp2.json()["job"]
+    assert job2["status"] == "PARTIAL"
+    assert job2["imported_count"] == 1
+    assert job2["rejected_count"] == 2
+    assert {e["field"] for e in job2["errors"]} == {"title", "body"}
+
+
+def test_github_csv_metadata_empty_vs_unknown_backfill_fts_exclusion_and_cross_source_scope(
+    client_with_ingestion: Any,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from app.db.ingestion import IngestedFeedbackRecord, PostgresIngestionStore
+    from app.services.ingestion_service import TITLE_ONLY_GITHUB_BODY_PLACEHOLDER
+
+    client, store, embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Present empty Labels cell -> [] (known empty), in-file duplicate embeds only once
+    csv_body = (
+        b"Number,Title,Labels,Repository,Created\n"
+        b'50,"Title only empty labels","",Acme/Web,2026-11-10T00:00:00Z\n'
+        b'50,"Title only empty labels","",acme/web,2026-11-10T00:00:00Z\n'
+    )
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Source Alpha", "csv_format": "github_issues"},
+        files={"file": ("gh_dedup.csv", csv_body, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["job"]["imported_count"] == 1
+    assert resp.json()["job"]["duplicate_count"] == 1
+    assert len(embedder.embedded_texts) == 1
+    assert embedder.embedded_texts[0] == "title: none | text: Title only empty labels"
+    rec = next(iter(store._feedback.values()))
+    assert rec.source_metadata["labels"] == []
+    assert rec.source_metadata["repository"] == "acme/web"
+
+    # 2. Embedding backfill ALSO excludes generated title-only placeholder
+    embedder.embedded_texts.clear()
+    bf = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert bf.status_code == 200, bf.text
+    assert bf.json()["updated"] == 1
+    assert embedder.embedded_texts == ["title: none | text: Title only empty labels"]
+    assert "No issue description provided" not in embedder.embedded_texts[0]
+
+    # 3. Importing the same issue under a DIFFERENT source_name creates a separate source_id
+    #    (existing uniqueness scope is (workspace_id, source_id, external_id))
+    resp_other_src = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Source Beta", "csv_format": "github_issues"},
+        files={"file": ("gh_dedup.csv", csv_body, "text/csv")},
+    )
+    assert resp_other_src.status_code == 201, resp_other_src.text
+    assert resp_other_src.json()["job"]["imported_count"] == 1
+    assert len(store._feedback) == 2
+
+    # 4. PostgresIngestionStore.insert_feedback_records SQL contract excludes placeholder from FTS
+    pg_store = PostgresIngestionStore("postgresql://user:pass@localhost:5432/db")
+    fake_cur = MagicMock()
+    fake_cur.fetchone.return_value = {"id": str(uuid.uuid4())}
+    fake_ctx = MagicMock()
+    fake_ctx.__enter__.return_value = fake_cur
+    fake_ctx.__exit__.return_value = False
+    with patch("app.db.ingestion.tenant_scoped_cursor", return_value=fake_ctx):
+        pg_store.insert_feedback_records(
+            workspace_id=WS_A,
+            source_id=uuid.uuid4(),
+            dataset_version="ingested_v1",
+            records=[
+                IngestedFeedbackRecord(
+                    external_id="gh:acme/web#50",
+                    title="Title only FTS check",
+                    body=TITLE_ONLY_GITHUB_BODY_PLACEHOLDER,
+                    severity="unspecified",
+                    source_metadata={"title_only": True, "repository": "acme/web"},
+                )
+            ],
+        )
+    executed_sql, executed_params = fake_cur.execute.call_args[0]
+    assert "source_metadata" in executed_sql
+    assert "to_tsvector('english'" in executed_sql
+    # Params index 8 = title for FTS, index 9 = fts_body (MUST be empty string, NOT placeholder)
+    assert executed_params[8] == "Title only FTS check"
+    assert executed_params[9] == ""
+
+
+def test_github_csv_option_a_rejects_missing_or_invalid_created_timestamp_never_fabricates(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Missing Created/CreatedAt/created_at header -> FAILED header error
+    no_created_header_csv = b"Number,Title,Repository\n1,No created column,acme/web\n"
+    resp_hdr = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Missing Created Col", "csv_format": "github_issues"},
+        files={"file": ("no_created.csv", no_created_header_csv, "text/csv")},
+    )
+    assert resp_hdr.status_code == 201, resp_hdr.text
+    hdr_job = resp_hdr.json()["job"]
+    assert hdr_job["status"] == "FAILED"
+    assert hdr_job["imported_count"] == 0
+    assert hdr_job["errors"][0]["field"] == "headers"
+    assert "Created" in hdr_job["errors"][0]["message"]
+    assert len(store._feedback) == 0
+
+    # 2. Row with blank Created or invalid date -> rejected with field="created_at"; valid row imported
+    mixed_dates_csv = (
+        b"Number,Title,Repository,Created\n"
+        b'10,"Blank created date",acme/web,\n'
+        b'11,"Invalid created date",acme/web,not-a-timestamp\n'
+        b'12,"Valid source timestamp",acme/web,2026-10-15T12:30:00Z\n'
+    )
+    resp_rows = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Mixed Dates CSV", "csv_format": "github_issues"},
+        files={"file": ("mixed_dates.csv", mixed_dates_csv, "text/csv")},
+    )
+    assert resp_rows.status_code == 201, resp_rows.text
+    job = resp_rows.json()["job"]
+    assert job["status"] == "PARTIAL"
+    assert job["imported_count"] == 1
+    assert job["rejected_count"] == 2
+    assert [e["field"] for e in job["errors"]] == ["created_at", "created_at"]
+    assert [e["row_number"] for e in job["errors"]] == [2, 3]
+    records = list(store._feedback.values())
+    assert len(records) == 1
+    assert records[0].external_id == "gh:acme/web#12"
+    assert records[0].created_at.isoformat() == "2026-10-15T12:30:00+00:00"
+    assert "created_at_missing" not in records[0].source_metadata
+
+
