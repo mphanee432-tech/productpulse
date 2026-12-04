@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from langchain_core.runnables import RunnableConfig
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from app.agents.jtbd import generate_jtbd_insights
 from app.agents.market_intelligence import analyze_competitor_snapshots
@@ -652,7 +653,8 @@ async def upload_csv_source(
     """Upload a bounded UTF-8 CSV feedback file (<= 1 MB, <= 500 rows) for Hybrid RAG."""
     raw_bytes = await file.read()
     try:
-        source, job = ingest_csv_feedback(
+        source, job = await run_in_threadpool(
+            ingest_csv_feedback,
             store=ingestion_store,
             workspace_id=auth_ctx.workspace_id,
             triggered_by=auth_ctx.user.user_id,

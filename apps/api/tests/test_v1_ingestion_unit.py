@@ -993,3 +993,122 @@ def test_backfill_partial_batch_budget_accounting_all_five_scenarios(
     assert b5["retries_executed"] == 1
     assert gov5.get_budget_status(workspace_id=WS_A).usage.runs_used == 1
     assert gov5.get_budget_status(workspace_id=WS_A).usage.tokens_used == b5["estimated_tokens"]
+
+
+def test_csv_upload_does_not_block_event_loop_health_check(
+    client_with_ingestion: Any,
+) -> None:
+    """Reproduce Render health-check starvation and verify /health stays responsive during CSV upload."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    _client, _store, _embedder, _gh, _role_map = client_with_ingestion
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class _SlowBlockingEmbeddingAdapter:
+        @property
+        def model_id(self) -> str:
+            return "gemini-embedding-2"
+
+        @property
+        def dimensions(self) -> int:
+            return 1536
+
+        def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+            entered.set()
+            # Simulates blocking synchronous network/DB work; bounded timeout avoids hangs if loop blocks
+            release.wait(timeout=1.0)
+            finished.set()
+            return [[0.01] * 1536 for _ in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [0.01] * 1536
+
+    app.dependency_overrides[v1_routes.get_optional_embedding_adapter] = (
+        lambda: _SlowBlockingEmbeddingAdapter()
+    )
+
+    csv_body = b"external_id,title,body\nel-1,Slow upload,Event loop responsiveness check\n"
+
+    async def _run_concurrent_upload_and_health() -> tuple[int, int, bool]:
+        health_while_ingesting = False
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            upload_task = asyncio.create_task(
+                ac.post(
+                    f"/api/v1/workspaces/{WS_A}/sources/csv",
+                    headers={"Authorization": "Bearer valid-token"},
+                    data={"source_name": "Event Loop Test CSV"},
+                    files={"file": ("loop.csv", csv_body, "text/csv")},
+                )
+            )
+            # Yield so upload_task reaches embed_documents
+            for _ in range(50):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+
+            health_resp = await ac.get("/api/v1/health")
+            health_while_ingesting = entered.is_set() and not finished.is_set()
+            release.set()
+            upload_resp = await upload_task
+        return (upload_resp.status_code, health_resp.status_code, health_while_ingesting)
+
+    upload_status, health_status, health_while_ingesting = asyncio.run(
+        _run_concurrent_upload_and_health()
+    )
+    assert upload_status == 201
+    assert health_status == 200
+    assert health_while_ingesting is True, (
+        "GET /api/v1/health was blocked until synchronous CSV ingestion finished."
+    )
+
+
+def test_csv_upload_120_rows_imports_and_deduplicates_deterministically(
+    client_with_ingestion: Any,
+) -> None:
+    """Verify 120-row CSV ingestion imports cleanly with mocked 1536d embeddings and deduplicates on repeat."""
+    client, _store, embedder, _gh, _role_map = client_with_ingestion
+    header = "external_id,title,body,category,severity,customer_segment"
+    rows = [header] + [
+        f"row-{i:03d},Feedback title {i},Detailed customer report number {i} on workflow latency,performance,high,enterprise"
+        for i in range(1, 121)
+    ]
+    csv_bytes = ("\n".join(rows) + "\n").encode("utf-8")
+
+    resp1 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Synthetic 120-Row CSV"},
+        files={"file": ("feedback_120.csv", csv_bytes, "text/csv")},
+    )
+    assert resp1.status_code == 201, resp1.text
+    job1 = resp1.json()["job"]
+    assert job1["status"] == "COMPLETED"
+    assert job1["total_records"] == 120
+    assert job1["imported_count"] == 120
+    assert job1["duplicate_count"] == 0
+    assert job1["rejected_count"] == 0
+    assert job1["errors"] == []
+    assert len(embedder.embedded_texts) == 120
+
+    # Repeat upload must deduplicate all 120 rows with zero additional embedding calls
+    resp2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Synthetic 120-Row CSV"},
+        files={"file": ("feedback_120.csv", csv_bytes, "text/csv")},
+    )
+    assert resp2.status_code == 201, resp2.text
+    job2 = resp2.json()["job"]
+    assert job2["status"] == "COMPLETED"
+    assert job2["total_records"] == 120
+    assert job2["imported_count"] == 0
+    assert job2["duplicate_count"] == 120
+    assert job2["rejected_count"] == 0
+    assert len(embedder.embedded_texts) == 120
