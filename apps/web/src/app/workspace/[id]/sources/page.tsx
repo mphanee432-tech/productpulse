@@ -269,9 +269,10 @@ export default function WorkspaceSourcesPage() {
                 <p className="text-xs text-slate-500">
                   {csvFormat === "github_issues" ? (
                     <>
-                      UTF-8 CSV (max 1 MB, 500 rows). Required: <code>Number</code>,{" "}
-                      <code>Title</code> (plus <code>Repository</code>, GitHub <code>URL</code>, or
-                      repository below). Title-only rows supported.
+                      UTF-8 CSV (max 1 MB, 500 rows). Required: <code>Number</code> (or GitHub{" "}
+                      <code>URL</code>), <code>Title</code>, <code>Created</code> (plus{" "}
+                      <code>Repository</code>, GitHub <code>URL</code>, or repository below).
+                      Title-only rows supported.
                     </>
                   ) : (
                     <>

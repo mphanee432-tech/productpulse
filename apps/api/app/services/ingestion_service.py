@@ -335,10 +335,13 @@ def parse_github_issues_csv(
     number_col = resolved_headers["number"]
     title_col = resolved_headers["title"]
     url_col = resolved_headers["url"]
-    if title_col is None or (number_col is None and url_col is None):
+    created_col = resolved_headers["created"]
+    if title_col is None or created_col is None or (number_col is None and url_col is None):
         missing = []
         if title_col is None:
             missing.append("Title (or subject)")
+        if created_col is None:
+            missing.append("Created (or CreatedAt / created_at)")
         if number_col is None and url_col is None:
             missing.append("Number (or issue_number / GitHub URL)")
         return (
@@ -359,7 +362,6 @@ def parse_github_issues_csv(
     state_col = resolved_headers["state"]
     labels_col = resolved_headers["labels"]
     author_col = resolved_headers["author"]
-    created_col = resolved_headers["created"]
     updated_col = resolved_headers["updated"]
     closed_col = resolved_headers["closed"]
     repo_col = resolved_headers["repository"]
@@ -498,20 +500,20 @@ def parse_github_issues_csv(
             continue
         resolved_repo = unique_repos[0]
 
-        created_dt, created_ok = _parse_strict_optional_timestamp(
-            row.get(created_col) if created_col else None
-        )
-        if not created_ok:
+        created_dt, created_ok = _parse_strict_optional_timestamp(row.get(created_col))
+        if not created_ok or created_dt is None:
             errors.append(
                 IngestionErrorItem(
                     row_number=row_idx,
                     field="created_at",
-                    message="Invalid 'Created' timestamp format; expected ISO-8601 date or datetime.",
+                    message=(
+                        "Row is missing a valid ISO-8601 'Created' timestamp "
+                        "(source creation timestamps are required and are not fabricated)."
+                    ),
                 )
             )
             continue
-        created_at_missing = created_dt is None
-        final_created_at = created_dt if created_dt is not None else datetime.now(UTC)
+        final_created_at = created_dt
 
         updated_dt, updated_ok = _parse_strict_optional_timestamp(
             row.get(updated_col) if updated_col else None
@@ -566,7 +568,6 @@ def parse_github_issues_csv(
             "updated_at": updated_dt.isoformat() if updated_dt is not None else None,
             "closed_at": closed_dt.isoformat() if closed_dt is not None else None,
             "title_only": title_only,
-            "created_at_missing": created_at_missing,
         }
 
         valid_records.append(

@@ -1168,7 +1168,8 @@ def test_github_csv_minimal_export_title_only_metadata_and_placeholder_excluded_
     assert r42.source_metadata["labels"] == ["performance", "high-priority"]
     assert r42.source_metadata["author"] == "alice"
     assert r42.source_metadata["title_only"] is True
-    assert r42.source_metadata["created_at_missing"] is False
+    assert "created_at_missing" not in r42.source_metadata
+    assert r42.created_at.isoformat() == "2026-11-10T09:30:00+00:00"
     assert r42.source_metadata["updated_at"] is None
     assert r42.source_metadata["closed_at"] is None
     # Generated placeholder MUST NOT be embedded and MUST NOT contain metadata blocks
@@ -1523,4 +1524,53 @@ def test_github_csv_metadata_empty_vs_unknown_backfill_fts_exclusion_and_cross_s
     # Params index 8 = title for FTS, index 9 = fts_body (MUST be empty string, NOT placeholder)
     assert executed_params[8] == "Title only FTS check"
     assert executed_params[9] == ""
+
+
+def test_github_csv_option_a_rejects_missing_or_invalid_created_timestamp_never_fabricates(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Missing Created/CreatedAt/created_at header -> FAILED header error
+    no_created_header_csv = b"Number,Title,Repository\n1,No created column,acme/web\n"
+    resp_hdr = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Missing Created Col", "csv_format": "github_issues"},
+        files={"file": ("no_created.csv", no_created_header_csv, "text/csv")},
+    )
+    assert resp_hdr.status_code == 201, resp_hdr.text
+    hdr_job = resp_hdr.json()["job"]
+    assert hdr_job["status"] == "FAILED"
+    assert hdr_job["imported_count"] == 0
+    assert hdr_job["errors"][0]["field"] == "headers"
+    assert "Created" in hdr_job["errors"][0]["message"]
+    assert len(store._feedback) == 0
+
+    # 2. Row with blank Created or invalid date -> rejected with field="created_at"; valid row imported
+    mixed_dates_csv = (
+        b"Number,Title,Repository,Created\n"
+        b'10,"Blank created date",acme/web,\n'
+        b'11,"Invalid created date",acme/web,not-a-timestamp\n'
+        b'12,"Valid source timestamp",acme/web,2026-10-15T12:30:00Z\n'
+    )
+    resp_rows = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Mixed Dates CSV", "csv_format": "github_issues"},
+        files={"file": ("mixed_dates.csv", mixed_dates_csv, "text/csv")},
+    )
+    assert resp_rows.status_code == 201, resp_rows.text
+    job = resp_rows.json()["job"]
+    assert job["status"] == "PARTIAL"
+    assert job["imported_count"] == 1
+    assert job["rejected_count"] == 2
+    assert [e["field"] for e in job["errors"]] == ["created_at", "created_at"]
+    assert [e["row_number"] for e in job["errors"]] == [2, 3]
+    records = list(store._feedback.values())
+    assert len(records) == 1
+    assert records[0].external_id == "gh:acme/web#12"
+    assert records[0].created_at.isoformat() == "2026-10-15T12:30:00+00:00"
+    assert "created_at_missing" not in records[0].source_metadata
+
 
