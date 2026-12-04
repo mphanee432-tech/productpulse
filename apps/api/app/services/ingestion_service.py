@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import math
 import os
 import re
 import uuid
@@ -20,7 +21,9 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import httpx
+from pydantic import BaseModel
 
+from app.db.governance import GovernanceStore
 from app.db.ingestion import (
     INGESTED_DATASET_VERSION,
     DataSourceRecord,
@@ -29,11 +32,14 @@ from app.db.ingestion import (
     IngestionJobRecord,
     IngestionStore,
     JobStatus,
+    parse_backfill_cursor,
 )
 from app.integrations.embeddings.gemini_embedding import (
+    DEFAULT_EMBED_BATCH_SIZE,
     EmbeddingAdapter,
     EmbeddingAdapterError,
     EmbeddingConfigError,
+    format_document_for_embedding,
 )
 
 MAX_CSV_BYTES = 1_048_576  # 1 MB
@@ -311,7 +317,10 @@ def _embed_new_records(
         )
         return (records, warnings)
 
-    texts = [f"{records[i].title}\n\n{records[i].body}" for i in new_indices]
+    texts = [
+        format_document_for_embedding(records[i].body, title=records[i].title)
+        for i in new_indices
+    ]
     try:
         vectors = embedding_adapter.embed_documents(texts)
         if len(vectors) != len(new_indices):
@@ -551,3 +560,208 @@ def ingest_github_issues(
         update={"last_synced_at": completed_job.completed_at, "latest_job": completed_job}
     )
     return (refreshed_source, completed_job)
+
+
+class EmbeddingBackfillResult(BaseModel):
+    """Structured summary of a bounded, idempotent, workspace-scoped embedding backfill."""
+
+    workspace_id: str
+    scanned: int
+    updated: int
+    remaining_null: int
+    force_reembed: bool = False
+    next_cursor: str | None = None
+    estimated_tokens: int = 0
+    api_batches_executed: int = 0
+    api_attempts: int = 0
+    retries_executed: int = 0
+    warning: str | None = None
+
+
+def backfill_workspace_embeddings(
+    *,
+    store: IngestionStore,
+    workspace_id: uuid.UUID,
+    embedding_adapter: EmbeddingAdapter | None,
+    governance_store: GovernanceStore | None = None,
+    limit: int = 100,
+    force_reembed: bool = False,
+    cursor: str | None = None,
+) -> EmbeddingBackfillResult:
+    """Backfill NULL embeddings (or regenerate all when `force_reembed=True`) in-place."""
+    after_cursor = parse_backfill_cursor(cursor) if cursor is not None else None
+    bounded_limit = max(1, min(limit, MAX_CSV_ROWS))
+
+    with store.workspace_backfill_lock(workspace_id=workspace_id):
+        candidates, total_matching, next_cursor = store.list_tickets_for_embedding_backfill(
+            workspace_id=workspace_id,
+            limit=bounded_limit,
+            force_reembed=force_reembed,
+            after_cursor=after_cursor,
+        )
+        if not candidates:
+            _, remaining_null, _ = store.list_tickets_for_embedding_backfill(
+                workspace_id=workspace_id,
+                limit=1,
+                force_reembed=False,
+            )
+            return EmbeddingBackfillResult(
+                workspace_id=str(workspace_id),
+                scanned=0,
+                updated=0,
+                remaining_null=remaining_null,
+                force_reembed=force_reembed,
+                next_cursor=None,
+                estimated_tokens=0,
+                api_batches_executed=0,
+                warning=None,
+            )
+
+        if embedding_adapter is None:
+            remaining = total_matching if not force_reembed else 0
+            return EmbeddingBackfillResult(
+                workspace_id=str(workspace_id),
+                scanned=len(candidates),
+                updated=0,
+                remaining_null=remaining,
+                force_reembed=force_reembed,
+                next_cursor=None,
+                estimated_tokens=0,
+                api_batches_executed=0,
+                warning=(
+                    "GEMINI_API_KEY is not configured; existing records remain searchable via "
+                    "PostgreSQL FTS until embeddings are enabled."
+                ),
+            )
+
+        texts = [format_document_for_embedding(c.body, title=c.title) for c in candidates]
+        estimated_tokens = max(1, sum(len(t) for t in texts) // 4)
+        batch_size = max(1, int(getattr(embedding_adapter, "_batch_size", DEFAULT_EMBED_BATCH_SIZE)))
+        expected_batches = math.ceil(len(candidates) / batch_size)
+
+        ledger_id: uuid.UUID | None = None
+        if governance_store is not None:
+            ledger_id = governance_store.reserve_budget(
+                workspace_id=workspace_id,
+                investigation_id=None,
+                estimated_tokens=estimated_tokens,
+                estimated_cost_usd=0.0,
+            )
+
+        try:
+            vectors = embedding_adapter.embed_documents(texts)
+            if len(vectors) != len(candidates):
+                raise EmbeddingAdapterError(
+                    f"Expected {len(candidates)} embeddings, received {len(vectors)}."
+                )
+        except (EmbeddingConfigError, EmbeddingAdapterError) as exc:
+            completed_items = exc.completed_items if isinstance(exc, EmbeddingAdapterError) else 0
+            completed_batches = (
+                exc.completed_batches if isinstance(exc, EmbeddingAdapterError) else 0
+            )
+            api_attempts = exc.api_attempts if isinstance(exc, EmbeddingAdapterError) else 0
+            retries_executed = (
+                exc.retries_executed if isinstance(exc, EmbeddingAdapterError) else 0
+            )
+            if (
+                isinstance(exc, EmbeddingAdapterError)
+                and api_attempts == 0
+                and exc.http_status is not None
+            ):
+                api_attempts = 1
+
+            consumed_tokens = 0
+            if api_attempts == 0 and completed_items == 0:
+                if governance_store is not None and ledger_id is not None:
+                    governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
+            else:
+                completed_tokens = sum(len(t) for t in texts[:completed_items]) // 4
+                failed_slice = texts[completed_items : completed_items + batch_size]
+                failed_batch_tokens = (
+                    max(1, sum(len(t) for t in failed_slice) // 4) if failed_slice else 0
+                )
+                failed_attempts = max(1, api_attempts - completed_batches)
+                consumed_tokens = max(1, completed_tokens + failed_batch_tokens * failed_attempts)
+                if governance_store is not None and ledger_id is not None:
+                    governance_store.reconcile_budget(
+                        workspace_id=workspace_id,
+                        ledger_id=ledger_id,
+                        actual_tokens=consumed_tokens,
+                        actual_cost_usd=0.0,
+                    )
+
+            _, remaining_null, _ = store.list_tickets_for_embedding_backfill(
+                workspace_id=workspace_id,
+                limit=1,
+                force_reembed=False,
+            )
+            return EmbeddingBackfillResult(
+                workspace_id=str(workspace_id),
+                scanned=len(candidates),
+                updated=0,
+                remaining_null=remaining_null,
+                force_reembed=force_reembed,
+                next_cursor=None,
+                estimated_tokens=consumed_tokens,
+                api_batches_executed=completed_batches,
+                api_attempts=api_attempts,
+                retries_executed=retries_executed,
+                warning=(
+                    f"Embedding backfill failed ({exc}); existing records were not modified "
+                    "and remain searchable via PostgreSQL FTS."
+                ),
+            )
+        except Exception:
+            if governance_store is not None and ledger_id is not None:
+                governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
+            raise
+
+        last_stats = getattr(embedding_adapter, "_last_run_stats", None)
+        if (
+            isinstance(last_stats, tuple)
+            and len(last_stats) == 3
+            and all(isinstance(v, int) for v in last_stats)
+            and last_stats[1] > 0
+        ):
+            completed_batches, total_attempts, total_retries = last_stats
+        else:
+            completed_batches = expected_batches
+            total_attempts = expected_batches
+            total_retries = 0
+
+        if total_retries > 0:
+            per_batch_est = max(1, estimated_tokens // max(1, completed_batches))
+            actual_tokens = estimated_tokens + per_batch_est * total_retries
+        else:
+            actual_tokens = estimated_tokens
+
+        updates = [
+            (candidate.id, vec) for candidate, vec in zip(candidates, vectors, strict=True)
+        ]
+        updated = store.update_ticket_embeddings(workspace_id=workspace_id, updates=updates)
+        if governance_store is not None and ledger_id is not None:
+            governance_store.reconcile_budget(
+                workspace_id=workspace_id,
+                ledger_id=ledger_id,
+                actual_tokens=actual_tokens,
+                actual_cost_usd=0.0,
+            )
+
+        _, remaining_null, _ = store.list_tickets_for_embedding_backfill(
+            workspace_id=workspace_id,
+            limit=1,
+            force_reembed=False,
+        )
+        return EmbeddingBackfillResult(
+            workspace_id=str(workspace_id),
+            scanned=len(candidates),
+            updated=updated,
+            remaining_null=remaining_null,
+            force_reembed=force_reembed,
+            next_cursor=next_cursor if force_reembed else (next_cursor if remaining_null > 0 else None),
+            estimated_tokens=actual_tokens,
+            api_batches_executed=completed_batches,
+            api_attempts=total_attempts,
+            retries_executed=total_retries,
+            warning=None,
+        )

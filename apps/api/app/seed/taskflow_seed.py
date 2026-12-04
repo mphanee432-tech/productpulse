@@ -19,7 +19,10 @@ from typing import Any
 import psycopg
 
 from app.db.rls_poc import tenant_scoped_cursor
-from app.integrations.embeddings.gemini_embedding import EmbeddingAdapter
+from app.integrations.embeddings.gemini_embedding import (
+    EmbeddingAdapter,
+    format_document_for_embedding,
+)
 
 DEFAULT_DATASET_VERSION = "taskflow_v1"
 DEFAULT_SEED = 42
@@ -519,7 +522,10 @@ def seed_taskflow_workspace(
 
     embeddings: list[str | None]
     if embedding_adapter is not None:
-        ticket_texts = [f"{t.subject}\n{t.body}" for t in dataset.support_tickets]
+        ticket_texts = [
+            format_document_for_embedding(t.body, title=t.subject)
+            for t in dataset.support_tickets
+        ]
         raw_vectors = embedding_adapter.embed_documents(ticket_texts)
         embeddings = [format_pgvector(vec) for vec in raw_vectors]
         embeddings_populated = True

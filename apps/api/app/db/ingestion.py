@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -84,6 +87,52 @@ class IngestedFeedbackRecord(BaseModel):
     embedding: list[float] | None = None
 
 
+class BackfillCursorError(ValueError):
+    """Raised when an embedding backfill pagination cursor is malformed."""
+
+
+class BackfillInProgressError(RuntimeError):
+    """Raised when another embedding backfill is already active for the same workspace."""
+
+
+def format_backfill_cursor(created_at: datetime, ticket_id: str) -> str:
+    """Encode a deterministic `(created_at, id)` keyset pagination cursor."""
+    ts = created_at.astimezone(UTC) if created_at.tzinfo is not None else created_at.replace(tzinfo=UTC)
+    return f"{ts.isoformat()}|{ticket_id}"
+
+
+def parse_backfill_cursor(cursor: str) -> tuple[datetime, str]:
+    """Decode and validate a keyset pagination cursor `(created_at, ticket_id)`."""
+    raw = cursor.strip()
+    parts = raw.split("|")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise BackfillCursorError("Invalid backfill cursor format.")
+    ts_str, id_str = parts
+    try:
+        parsed_ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if parsed_ts.tzinfo is None:
+            parsed_ts = parsed_ts.replace(tzinfo=UTC)
+        parsed_id = str(uuid.UUID(id_str))
+    except ValueError as exc:
+        raise BackfillCursorError("Invalid backfill cursor timestamp or record ID.") from exc
+    return (parsed_ts, parsed_id)
+
+
+def _backfill_lock_key(workspace_id: uuid.UUID) -> int:
+    """Derive a dedicated 64-bit PostgreSQL advisory lock key for workspace embedding backfill."""
+    digest = hashlib.sha256(f"embedding_backfill:{workspace_id}".encode()).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
+class EmbeddingBackfillCandidate(BaseModel):
+    """Workspace-scoped feedback ticket selected for embedding backfill or regeneration."""
+
+    id: str
+    title: str
+    body: str
+    created_at: datetime
+
+
 class IngestionStore(Protocol):
     """Persistence contract for M02 data sources, ingestion jobs, and feedback records."""
 
@@ -153,6 +202,25 @@ class IngestionStore(Protocol):
         workspace_id: uuid.UUID,
         job_id: uuid.UUID,
     ) -> IngestionJobRecord | None: ...
+
+    def list_tickets_for_embedding_backfill(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 100,
+        force_reembed: bool = False,
+        after_cursor: tuple[datetime, str] | None = None,
+    ) -> tuple[list[EmbeddingBackfillCandidate], int, str | None]: ...
+
+    def update_ticket_embeddings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        updates: Sequence[tuple[str, list[float]]],
+    ) -> int: ...
+
+    @contextmanager
+    def workspace_backfill_lock(self, *, workspace_id: uuid.UUID) -> Iterator[None]: ...
 
 
 def load_data_ingestion_migration_sql() -> str:
@@ -544,6 +612,161 @@ class PostgresIngestionStore:
             row = cur.fetchone()
             return _row_to_job(dict(row)) if row is not None else None
 
+    def list_tickets_for_embedding_backfill(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 100,
+        force_reembed: bool = False,
+        after_cursor: tuple[datetime, str] | None = None,
+    ) -> tuple[list[EmbeddingBackfillCandidate], int, str | None]:
+        ws_str = str(workspace_id)
+        bounded_limit = max(1, min(limit, 500))
+        fetch_limit = bounded_limit + 1
+        with tenant_scoped_cursor(self._database_url, workspace_id=ws_str) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            if force_reembed:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM public.taskflow_support_tickets
+                    WHERE workspace_id = %s::uuid
+                    """,
+                    (ws_str,),
+                )
+                count_row = cur.fetchone()
+                total_matching = int(count_row["cnt"]) if count_row is not None else 0
+                if after_cursor is not None:
+                    cur.execute(
+                        """
+                        SELECT id, subject, body, created_at
+                        FROM public.taskflow_support_tickets
+                        WHERE workspace_id = %s::uuid
+                          AND (created_at, id) > (%s::timestamptz, %s::uuid)
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT %s
+                        """,
+                        (ws_str, after_cursor[0], after_cursor[1], fetch_limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, subject, body, created_at
+                        FROM public.taskflow_support_tickets
+                        WHERE workspace_id = %s::uuid
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT %s
+                        """,
+                        (ws_str, fetch_limit),
+                    )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM public.taskflow_support_tickets
+                    WHERE workspace_id = %s::uuid
+                      AND embedding IS NULL
+                    """,
+                    (ws_str,),
+                )
+                count_row = cur.fetchone()
+                total_matching = int(count_row["cnt"]) if count_row is not None else 0
+                if after_cursor is not None:
+                    cur.execute(
+                        """
+                        SELECT id, subject, body, created_at
+                        FROM public.taskflow_support_tickets
+                        WHERE workspace_id = %s::uuid
+                          AND embedding IS NULL
+                          AND (created_at, id) > (%s::timestamptz, %s::uuid)
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT %s
+                        """,
+                        (ws_str, after_cursor[0], after_cursor[1], fetch_limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, subject, body, created_at
+                        FROM public.taskflow_support_tickets
+                        WHERE workspace_id = %s::uuid
+                          AND embedding IS NULL
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT %s
+                        """,
+                        (ws_str, fetch_limit),
+                    )
+            rows = cur.fetchall()
+        has_more = len(rows) > bounded_limit
+        page_rows = rows[:bounded_limit]
+        candidates = [
+            EmbeddingBackfillCandidate(
+                id=str(r["id"]),
+                title=str(r["subject"] or ""),
+                body=str(r["body"] or ""),
+                created_at=(
+                    r["created_at"]
+                    if isinstance(r["created_at"], datetime)
+                    else datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
+                ),
+            )
+            for r in page_rows
+        ]
+        next_cursor = (
+            format_backfill_cursor(candidates[-1].created_at, candidates[-1].id)
+            if has_more and candidates
+            else None
+        )
+        return (candidates, total_matching, next_cursor)
+
+    def update_ticket_embeddings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        updates: Sequence[tuple[str, list[float]]],
+    ) -> int:
+        if not updates:
+            return 0
+        ws_str = str(workspace_id)
+        updated = 0
+        with tenant_scoped_cursor(self._database_url, workspace_id=ws_str) as cur:
+            for ticket_id, vec in updates:
+                vec_literal = format_pgvector(vec)
+                cur.execute(
+                    """
+                    UPDATE public.taskflow_support_tickets
+                    SET embedding = %s::vector
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (vec_literal, ws_str, ticket_id),
+                )
+                updated += cur.rowcount
+        return updated
+
+    @contextmanager
+    def workspace_backfill_lock(self, *, workspace_id: uuid.UUID) -> Iterator[None]:
+        """Acquire a non-blocking session-level PostgreSQL advisory lock (zero open txn).
+
+        Coordinates across multiple backend instances without holding a long-running
+        database transaction open while external Gemini embedding HTTP requests run.
+        """
+        lock_key = _backfill_lock_key(workspace_id)
+        with psycopg.connect(self._database_url, autocommit=True, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+                row = cur.fetchone()
+                acquired = bool(row[0]) if row is not None else False
+            if not acquired:
+                raise BackfillInProgressError(
+                    "An embedding backfill is already in progress for this workspace."
+                )
+            try:
+                yield
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+
 
 class InMemoryIngestionStore:
     """Thread-safe offline store for M02 unit testing with exact workspace isolation."""
@@ -552,6 +775,9 @@ class InMemoryIngestionStore:
         self._sources: dict[str, DataSourceRecord] = {}
         self._jobs: dict[str, IngestionJobRecord] = {}
         self._feedback: dict[tuple[str, str, str], IngestedFeedbackRecord] = {}
+        self._feedback_ids: dict[tuple[str, str, str], str] = {}
+        self._backfill_locks_guard = threading.Lock()
+        self._backfill_locks: dict[str, threading.Lock] = {}
 
     def list_sources(self, *, workspace_id: uuid.UUID) -> list[DataSourceRecord]:
         ws_str = str(workspace_id)
@@ -660,6 +886,7 @@ class InMemoryIngestionStore:
                 duplicates += 1
             else:
                 self._feedback[key] = rec
+                self._feedback_ids[key] = str(uuid.uuid4())
                 imported += 1
         return (imported, duplicates)
 
@@ -736,3 +963,87 @@ class InMemoryIngestionStore:
             if all(tok in haystack for tok in tokens):
                 hits.append(rec)
         return hits[:top_k]
+
+    def list_tickets_for_embedding_backfill(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        limit: int = 100,
+        force_reembed: bool = False,
+        after_cursor: tuple[datetime, str] | None = None,
+    ) -> tuple[list[EmbeddingBackfillCandidate], int, str | None]:
+        ws_str = str(workspace_id)
+        bounded_limit = max(1, min(limit, 500))
+        all_matching: list[EmbeddingBackfillCandidate] = []
+        for key, rec in self._feedback.items():
+            rec_ws, _src, _ext = key
+            if rec_ws != ws_str:
+                continue
+            if not force_reembed and rec.embedding is not None:
+                continue
+            ticket_id = self._feedback_ids.setdefault(key, str(uuid.uuid4()))
+            ts = (
+                rec.created_at.astimezone(UTC)
+                if rec.created_at.tzinfo is not None
+                else rec.created_at.replace(tzinfo=UTC)
+            )
+            all_matching.append(
+                EmbeddingBackfillCandidate(
+                    id=ticket_id,
+                    title=rec.title,
+                    body=rec.body,
+                    created_at=ts,
+                )
+            )
+        all_matching.sort(key=lambda c: (c.created_at, c.id))
+        total_matching = len(all_matching)
+        if after_cursor is not None:
+            cursor_ts, cursor_id = after_cursor
+            filtered = [
+                c for c in all_matching if (c.created_at, c.id) > (cursor_ts, cursor_id)
+            ]
+        else:
+            filtered = all_matching
+        has_more = len(filtered) > bounded_limit
+        page = filtered[:bounded_limit]
+        next_cursor = (
+            format_backfill_cursor(page[-1].created_at, page[-1].id)
+            if has_more and page
+            else None
+        )
+        return (page, total_matching, next_cursor)
+
+    def update_ticket_embeddings(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        updates: Sequence[tuple[str, list[float]]],
+    ) -> int:
+        ws_str = str(workspace_id)
+        id_to_key = {
+            tid: key
+            for key, tid in self._feedback_ids.items()
+            if key[0] == ws_str
+        }
+        updated = 0
+        for ticket_id, vec in updates:
+            key = id_to_key.get(ticket_id)
+            if key is None or key not in self._feedback:
+                continue
+            self._feedback[key] = self._feedback[key].model_copy(update={"embedding": list(vec)})
+            updated += 1
+        return updated
+
+    @contextmanager
+    def workspace_backfill_lock(self, *, workspace_id: uuid.UUID) -> Iterator[None]:
+        ws_str = str(workspace_id)
+        with self._backfill_locks_guard:
+            lock = self._backfill_locks.setdefault(ws_str, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise BackfillInProgressError(
+                "An embedding backfill is already in progress for this workspace."
+            )
+        try:
+            yield
+        finally:
+            lock.release()

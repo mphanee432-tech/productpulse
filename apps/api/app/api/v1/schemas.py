@@ -151,6 +151,12 @@ class IngestionRunResponse(BaseModel):
     job: IngestionJobRecord
 
 
+class EmbeddingBackfillRequest(BaseModel):
+    limit: int = Field(default=100, ge=1, le=500)
+    force_reembed: bool = False
+    cursor: str | None = Field(default=None, max_length=128)
+
+
 class InvestigationHistoryListResponse(BaseModel):
     workspace_id: str
     items: list[InvestigationRunSummary] = Field(default_factory=list)
