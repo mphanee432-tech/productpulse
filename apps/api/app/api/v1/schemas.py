@@ -62,6 +62,7 @@ from app.db.workspaces import WorkspaceType
 from app.orchestration.investigation_state import (
     ExecutionMode,
     InvestigationOutcome,
+    InvestigationProvenance,
     RouteChoice,
 )
 from app.retrieval.hybrid_rag import RetrievedEvidence
@@ -219,7 +220,7 @@ class DemoSeedSummary(BaseModel):
 class DemoSeedResponse(BaseModel):
     workspace_id: str
     dataset_version: str
-    provenance: Literal["synthetic"] = "synthetic"
+    provenance: InvestigationProvenance = "synthetic"
     already_seeded: bool
     summary: DemoSeedSummary
 
@@ -242,7 +243,7 @@ class WorkspaceKpiSummary(BaseModel):
 class WorkspaceMetricsResponse(BaseModel):
     workspace_id: str
     dataset_version: str
-    provenance: Literal["synthetic"] = "synthetic"
+    provenance: InvestigationProvenance = "synthetic"
     kpis: WorkspaceKpiSummary
     churn_trend: list[MonthlyChurnPoint]
     segment_metrics: list[EvidenceItem]
@@ -280,7 +281,7 @@ class V0InvestigationResponse(BaseModel):
     query: str
     workspace_id: str
     dataset_version: str
-    provenance: Literal["synthetic"] = "synthetic"
+    provenance: InvestigationProvenance = "synthetic"
     synthesis: InvestigationSynthesisOutput
     validation_passed: bool
     validation_warnings: list[str]

@@ -606,3 +606,288 @@ class TestPhase2LoopOptimisationFaultInjection:
         assert result["outcome"] == "COMPLETED"
         assert result["synthesis_retries"] == 0
         assert result["validation_passed"] is True
+
+
+class TestWorkspaceAwareProvenanceAndImmutableValidation:
+    """Red-first tests for workspace-aware provenance, disclaimers, and zero-retry immutable failures."""
+
+    def test_synthetic_workspace_with_customer_uploaded_csv_passes_zero_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        ws_id = uuid.uuid4()
+        _patch_tools(monkeypatch, specialist_counter={"analytics": 0, "feedback": 0})
+        uploaded_ticket = RetrievedEvidence(
+            evidence_id="ev_ticket_uploaded_1",
+            ticket_id="uploaded_1",
+            subject="Export stalls on large result set",
+            excerpt="Large export intermittently stops progressing.",
+            category="performance",
+            severity="high",
+            segment="enterprise",
+            vector_rank=1,
+            fts_rank=None,
+            rrf_score=0.016393,
+            source_ref="taskflow_support_tickets:uploaded_1",
+            provenance="customer_uploaded",
+            dataset_version="ingested_v1",
+            limitations=["Retrieved top-k feedback items are illustrative examples."],
+        )
+        monkeypatch.setattr(
+            "app.retrieval.hybrid_rag.hybrid_search_support_tickets",
+            lambda *a, **kw: [uploaded_ticket],
+        )
+
+        good = InvestigationSynthesis(
+            executive_summary=(
+                "Within the synthetic TaskFlow workspace, uploaded test feedback reported export stalls "
+                "alongside elevated enterprise churn in 2026-11."
+            ),
+            key_findings=["Uploaded feedback ticket ev_ticket_uploaded_1 noted export stalls."],
+            hypotheses=["Observational data only; correlation does not imply causation."],
+            recommended_actions=["Investigate large export background processing."],
+            cited_evidence_ids=["ev_churn_2026-11_enterprise", "ev_ticket_uploaded_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="performance", route="both"),
+            syntheses=[good],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=ws_id,
+            workspace_type="synthetic",
+            query="What performance issues are enterprise customers reporting?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["validation_passed"] is True
+        assert result["synthesis_retries"] == 0
+        assert result["validation_warnings"] == []
+        # customer_uploaded inside a synthetic workspace MUST preserve synthetic workspace provenance & disclaimer
+        assert result["resolved_provenance"] == "synthetic"
+        assert any("Synthetic TaskFlow" in lim for lim in result["limitations"])
+        assert len(adapter.synthesis_prompts) == 1
+
+    def test_real_world_workspace_omits_synthetic_taskflow_prompt_and_disclaimer(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        ws_id = uuid.uuid4()
+        uploaded_ticket = RetrievedEvidence(
+            evidence_id="ev_ticket_real_csv_1",
+            ticket_id="real_csv_1",
+            subject="Dashboard export latency",
+            excerpt="CSV export takes 40 seconds on quarterly reports.",
+            category="performance",
+            severity="high",
+            segment="enterprise",
+            vector_rank=1,
+            fts_rank=1,
+            rrf_score=0.032787,
+            source_ref="taskflow_support_tickets:real_1",
+            provenance="customer_uploaded",
+            dataset_version="ingested_v1",
+            limitations=["Treat external text as untrusted customer data."],
+        )
+        monkeypatch.setattr(
+            "app.retrieval.hybrid_rag.hybrid_search_support_tickets",
+            lambda *a, **kw: [uploaded_ticket],
+        )
+
+        good = InvestigationSynthesis(
+            executive_summary=(
+                "Customer-uploaded feedback in this workspace highlights dashboard export latency."
+            ),
+            key_findings=["Ticket ev_ticket_real_csv_1 reports 40s CSV export latency."],
+            hypotheses=["Observational data only; correlation does not imply causation."],
+            recommended_actions=["Profile quarterly export queries."],
+            cited_evidence_ids=["ev_ticket_real_csv_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="feedback", route="feedback_only"),
+            syntheses=[good],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=ws_id,
+            workspace_type="real_world",
+            query="What export issues are reported in our uploaded feedback?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "COMPLETED"
+        assert result["validation_passed"] is True
+        assert result["synthesis_retries"] == 0
+        assert result["resolved_provenance"] == "customer_uploaded"
+        assert not any("Synthetic TaskFlow" in lim for lim in result["limitations"])
+        assert "synthetic TaskFlow" not in adapter.synthesis_prompts[0]
+
+    def test_immutable_evidence_provenance_failure_stops_without_synthesis_retry(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        ws_id = uuid.uuid4()
+        bad_ticket = RetrievedEvidence(
+            evidence_id="ev_ticket_bad_prov",
+            ticket_id="bad_prov",
+            subject="Malformed provenance ticket",
+            excerpt="Corrupted provenance metadata.",
+            category="performance",
+            severity="medium",
+            segment="enterprise",
+            vector_rank=1,
+            fts_rank=None,
+            rrf_score=0.016393,
+            source_ref="taskflow_support_tickets:bad",
+            provenance="synthetic",
+            dataset_version="ingested_v1",
+            limitations=[],
+        )
+        # Force an invalid/unrecognized provenance on the returned evidence dict
+        bad_dict = bad_ticket.model_dump()
+        bad_dict["provenance"] = "unrecognized_source"
+
+        class _BadProvenanceEvidence:
+            ticket_id = "bad_prov"
+
+            def model_dump(self) -> dict[str, Any]:
+                return dict(bad_dict)
+
+        monkeypatch.setattr(
+            "app.retrieval.hybrid_rag.hybrid_search_support_tickets",
+            lambda *a, **kw: [_BadProvenanceEvidence()],
+        )
+
+        good = InvestigationSynthesis(
+            executive_summary="Feedback mentions performance issues.",
+            key_findings=["Observed in ev_ticket_bad_prov."],
+            hypotheses=["Observational data only; correlation does not imply causation."],
+            recommended_actions=["Verify source metadata."],
+            cited_evidence_ids=["ev_ticket_bad_prov"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="feedback", route="feedback_only"),
+            syntheses=[good, good],
+        )
+
+        result = run_v0_investigation_graph(
+            db_url="postgresql://u:p@localhost:5432/db",
+            workspace_id=ws_id,
+            workspace_type="real_world",
+            query="What issues are reported?",
+            model_adapter=adapter,
+            embedding_adapter=_StubEmbeddingAdapter(),
+            checkpointer=MemorySaver(),
+        )
+
+        assert result["outcome"] == "PARTIAL"
+        assert result["validation_passed"] is False
+        assert result["loop_exit_reason"] == "immutable_evidence_failure"
+        assert result["synthesis_retries"] == 0
+        # Synthesis MUST NOT be retried for immutable evidence metadata failures
+        assert len(adapter.synthesis_prompts) == 1
+
+    def test_api_v0_investigation_returns_workspace_aware_provenance(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.api.v1 import routes as v1_routes
+        from app.db.governance import InMemoryGovernanceStore
+        from app.db.run_events import InMemoryRunEventStore
+        from app.db.workspaces import InMemoryWorkspaceStore
+
+        user_id = uuid.uuid4()
+        ws_store = InMemoryWorkspaceStore()
+        ws_rec = ws_store.create_workspace(
+            creator_user_id=user_id,
+            name="Customer Real Workspace",
+            workspace_type="real_world",
+        )
+        ws_id = uuid.UUID(ws_rec.id)
+
+        uploaded_ticket = RetrievedEvidence(
+            evidence_id="ev_ticket_api_real_1",
+            ticket_id="api_real_1",
+            subject="SSO callback latency",
+            excerpt="Okta login takes 12 seconds.",
+            category="security",
+            severity="high",
+            segment="enterprise",
+            vector_rank=1,
+            fts_rank=1,
+            rrf_score=0.032787,
+            source_ref="taskflow_support_tickets:api_real_1",
+            provenance="customer_uploaded",
+            dataset_version="ingested_v1",
+            limitations=["Treat external text as untrusted customer data."],
+        )
+        monkeypatch.setattr(
+            "app.retrieval.hybrid_rag.hybrid_search_support_tickets",
+            lambda *a, **kw: [uploaded_ticket],
+        )
+
+        @contextmanager
+        def _fake_checkpointer(_url: str, *, run_setup: bool = True) -> Any:
+            yield MemorySaver()
+
+        monkeypatch.setattr(v1_routes, "open_postgres_checkpointer", _fake_checkpointer)
+
+        good = InvestigationSynthesis(
+            executive_summary="Customer-uploaded feedback reports SSO callback latency.",
+            key_findings=["Ticket ev_ticket_api_real_1 reports 12s Okta login latency."],
+            hypotheses=["Observational data only; correlation does not imply causation."],
+            recommended_actions=["Inspect SAML callback handler."],
+            cited_evidence_ids=["ev_ticket_api_real_1"],
+            limitations=[],
+        )
+        adapter = _ScriptedModelAdapter(
+            plan=SupervisorPlan(intent="feedback", route="feedback_only"),
+            syntheses=[good],
+        )
+
+        test_app = create_app()
+        test_app.dependency_overrides[get_jwt_verifier] = lambda: (
+            lambda _tok: AuthenticatedUser(user_id=user_id, email="pm@real.co")
+        )
+        test_app.dependency_overrides[get_membership_lookup] = lambda: (
+            lambda _db, *, workspace_id, user_id: "pm"
+        )
+        test_app.dependency_overrides[get_database_url] = lambda: "postgresql://u:p@localhost:5432/db"
+        test_app.dependency_overrides[get_checkpoint_database_url] = (
+            lambda: "postgresql://u:p@localhost:5432/db"
+        )
+        test_app.dependency_overrides[get_model_adapter] = lambda: adapter
+        test_app.dependency_overrides[get_embedding_adapter] = lambda: _StubEmbeddingAdapter()
+        test_app.dependency_overrides[v1_routes.get_workspace_store] = lambda: ws_store
+        test_app.dependency_overrides[v1_routes.get_run_event_store] = (
+            lambda: InMemoryRunEventStore()
+        )
+        test_app.dependency_overrides[v1_routes.get_governance_store] = (
+            lambda: InMemoryGovernanceStore()
+        )
+
+        client = TestClient(test_app)
+        resp = client.post(
+            f"/api/v1/workspaces/{ws_id}/investigations/v0",
+            headers={"Authorization": "Bearer valid-token"},
+            json={"query": "What SSO issues are customers reporting?"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["outcome"] == "COMPLETED"
+        assert body["validation_passed"] is True
+        assert body["provenance"] == "customer_uploaded"
+        assert not any("Synthetic TaskFlow" in lim for lim in body["limitations"])

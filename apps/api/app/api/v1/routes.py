@@ -145,6 +145,7 @@ from app.db.run_events import (
 from app.db.workspaces import (
     PostgresWorkspaceStore,
     WorkspaceStore,
+    WorkspaceType,
     apply_workspace_listing_rls_migration,
 )
 from app.integrations.embeddings.gemini_embedding import (
@@ -1214,6 +1215,7 @@ def _build_investigation_response(
         query=cleaned_query,
         workspace_id=str(workspace_id),
         dataset_version=DEFAULT_DATASET_VERSION,
+        provenance=final_state.get("resolved_provenance", "synthetic"),
         synthesis=synthesis,
         validation_passed=bool(final_state.get("validation_passed", False)),
         validation_warnings=[str(w) for w in final_state.get("validation_warnings", [])],
@@ -1277,6 +1279,22 @@ def get_workspace_investigation_detail(
     return InvestigationRunDetailResponse.model_validate(detail.model_dump())
 
 
+def _resolve_workspace_type(
+    workspace_store: WorkspaceStore,
+    *,
+    workspace_id: uuid.UUID,
+    role: Any,
+) -> WorkspaceType:
+    """Resolve trusted workspace_type ('synthetic' | 'real_world') from WorkspaceStore."""
+    if workspace_id == DEMO_WORKSPACE_ID:
+        return "synthetic"
+    try:
+        ws = workspace_store.get_workspace(workspace_id=workspace_id, role=role)
+    except Exception:
+        return "synthetic"
+    return ws.workspace_type if ws is not None else "synthetic"
+
+
 @router.post(
     "/workspaces/{workspace_id}/investigations/v0",
     response_model=V0InvestigationResponse,
@@ -1290,10 +1308,14 @@ def run_v0_investigation(
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
     event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
     governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    workspace_store: Annotated[WorkspaceStore, Depends(get_workspace_store)],
     tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
 ) -> V0InvestigationResponse:
     """Run the POC-03 multi-agent LangGraph investigation backed by PostgresSaver + RLS."""
     workspace_id = auth_ctx.workspace_id
+    workspace_type = _resolve_workspace_type(
+        workspace_store, workspace_id=workspace_id, role=auth_ctx.role
+    )
     cleaned_query = body.query.strip()
     if len(cleaned_query) < 3:
         raise HTTPException(
@@ -1339,6 +1361,7 @@ def run_v0_investigation(
                 dataset_version=DEFAULT_DATASET_VERSION,
                 top_k=body.top_k,
                 execution_mode=body.execution_mode,
+                workspace_type=workspace_type,
             )
     except ValueError as exc:
         governance_store.release_budget(workspace_id=workspace_id, ledger_id=ledger_id)
@@ -1402,10 +1425,14 @@ def stream_v0_investigation(
     embedding_adapter: Annotated[EmbeddingAdapter, Depends(get_embedding_adapter)],
     event_store: Annotated[RunEventStore, Depends(get_run_event_store)],
     governance_store: Annotated[GovernanceStore, Depends(get_governance_store)],
+    workspace_store: Annotated[WorkspaceStore, Depends(get_workspace_store)],
     tracer: Annotated[LangfuseTracer, Depends(get_langfuse_tracer)],
 ) -> StreamingResponse:
     """Stream live V0 investigation progress via SSE and persist ordered events for replay."""
     workspace_id = auth_ctx.workspace_id
+    workspace_type = _resolve_workspace_type(
+        workspace_store, workspace_id=workspace_id, role=auth_ctx.role
+    )
     cleaned_query = body.query.strip()
     if len(cleaned_query) < 3:
         raise HTTPException(
@@ -1473,6 +1500,7 @@ def stream_v0_investigation(
                 initial_state: InvestigationState = {
                     "thread_id": thread_id,
                     "workspace_id": str(workspace_id),
+                    "workspace_type": workspace_type,
                     "dataset_version": DEFAULT_DATASET_VERSION,
                     "query": cleaned_query,
                     "top_k": body.top_k,

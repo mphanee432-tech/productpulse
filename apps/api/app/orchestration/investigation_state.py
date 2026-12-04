@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 
 RouteChoice = Literal["analytics_only", "feedback_only", "both", "market_only", "all"]
 ExecutionMode = Literal["single_agent", "fixed_workflow", "multi_agent"]
+WorkspaceType = Literal["synthetic", "real_world"]
+InvestigationProvenance = Literal["synthetic", "real_world", "customer_uploaded", "mixed"]
 InvestigationOutcome = Literal["COMPLETED", "PARTIAL", "FAILED"]
 LoopExitReason = Literal[
     "passed",
@@ -17,6 +19,7 @@ LoopExitReason = Literal[
     "retry_cap_reached",
     "llm_call_cap_reached",
     "deadline_exceeded",
+    "immutable_evidence_failure",
 ]
 
 LIST_RESET_SENTINEL = "__RESET__"
@@ -179,6 +182,7 @@ class InvestigationState(TypedDict, total=False):
     # Inputs
     thread_id: str
     workspace_id: str
+    workspace_type: WorkspaceType
     dataset_version: str
     query: str
     top_k: int
@@ -215,6 +219,7 @@ class InvestigationState(TypedDict, total=False):
     # Final output, bounded loop state & deterministic validation
     synthesis: dict[str, Any] | None
     critic_review: dict[str, Any] | None
+    resolved_provenance: InvestigationProvenance
     validation_passed: bool
     validation_warnings: list[str]
     limitations: list[str]

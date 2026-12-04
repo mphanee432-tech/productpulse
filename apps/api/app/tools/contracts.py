@@ -63,6 +63,7 @@ class ExecutionTraceSummary(BaseModel):
         "retry_cap_reached",
         "llm_call_cap_reached",
         "deadline_exceeded",
+        "immutable_evidence_failure",
     ] = "passed"
     synthesis_retries: int = Field(default=0, ge=0)
     execution_mode: Literal["single_agent", "fixed_workflow", "multi_agent"] = "multi_agent"
