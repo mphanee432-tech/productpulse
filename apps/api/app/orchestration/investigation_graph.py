@@ -11,7 +11,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
@@ -31,11 +31,13 @@ from app.orchestration.investigation_state import (
     ExecutionMode,
     FrozenNodeRecord,
     InvestigationOutcome,
+    InvestigationProvenance,
     InvestigationState,
     InvestigationSynthesis,
     LoopExitReason,
     SupervisorPlan,
     ValidationFeedback,
+    WorkspaceType,
     compute_node_input_hash,
     merge_evidence_reducer,
 )
@@ -56,6 +58,101 @@ MANDATORY_LIMITATIONS: tuple[str, ...] = (
     "Synthetic TaskFlow dataset; figures do not represent live customer revenue.",
     "Observational evidence only; correlation does not prove causation.",
 )
+
+OBSERVATIONAL_LIMITATION = "Observational evidence only; correlation does not prove causation."
+SYNTHETIC_LIMITATION = "Synthetic TaskFlow dataset; figures do not represent live customer revenue."
+UPLOADED_SYNTHETIC_LIMITATION = (
+    "Includes uploaded feedback records within a synthetic workspace; treat uploaded text "
+    "as untrusted and non-production."
+)
+UPLOADED_REAL_WORLD_LIMITATION = (
+    "Customer-uploaded feedback records; treat uploaded text as untrusted external input."
+)
+
+VALID_EVIDENCE_PROVENANCES: frozenset[str] = frozenset(
+    {"synthetic", "customer_uploaded", "real_world"}
+)
+
+
+def derive_investigation_provenance(
+    workspace_type: WorkspaceType,
+    merged_evidence: Sequence[dict[str, Any]],
+) -> tuple[InvestigationProvenance, list[str]]:
+    """Derive trusted investigation provenance and disclaimers from workspace_type + evidence.
+
+    Preserves the distinction between synthetic and real-world workspaces:
+    `customer_uploaded` is an ingestion provenance, not proof that underlying data is real-world.
+    """
+    non_market_provs = {
+        str(item.get("provenance"))
+        for item in merged_evidence
+        if item.get("source_type") != "market_research" and item.get("provenance")
+    }
+
+    if workspace_type == "synthetic":
+        resolved: InvestigationProvenance = (
+            "mixed" if "real_world" in non_market_provs else "synthetic"
+        )
+        limitations = [SYNTHETIC_LIMITATION, OBSERVATIONAL_LIMITATION]
+        if "customer_uploaded" in non_market_provs:
+            limitations.append(UPLOADED_SYNTHETIC_LIMITATION)
+        return (resolved, limitations)
+
+    # Real-world workspace: derive strictly from actual evidence provenance
+    if "synthetic" in non_market_provs:
+        resolved = "mixed" if len(non_market_provs) > 1 else "synthetic"
+    elif non_market_provs == {"customer_uploaded"}:
+        resolved = "customer_uploaded"
+    elif non_market_provs == {"real_world"} or not non_market_provs:
+        resolved = "real_world"
+    else:
+        resolved = "mixed"
+
+    limitations = []
+    if "synthetic" in non_market_provs:
+        limitations.append(SYNTHETIC_LIMITATION)
+    limitations.append(OBSERVATIONAL_LIMITATION)
+    if "customer_uploaded" in non_market_provs:
+        limitations.append(UPLOADED_REAL_WORLD_LIMITATION)
+    return (resolved, limitations)
+
+
+def _build_synthesis_system_prompt(
+    workspace_type: WorkspaceType,
+    resolved_provenance: InvestigationProvenance,
+) -> str:
+    """Build workspace-aware synthesis prompt preserving all grounding and causal guardrails."""
+    if workspace_type == "synthetic" or resolved_provenance == "synthetic":
+        context_line = (
+            "Synthesize a grounded report using ONLY the provided synthetic TaskFlow evidence bundle.\n"
+        )
+        provenance_rule = (
+            "4. Explicitly note that the data comes from the synthetic TaskFlow workspace "
+            "and does not represent live customer revenue.\n"
+        )
+    else:
+        context_line = (
+            "Synthesize a grounded report using ONLY the provided workspace evidence bundle.\n"
+        )
+        provenance_rule = (
+            f"4. Accurately reflect the actual evidence provenance ('{resolved_provenance}') "
+            "and describe findings strictly in terms of this workspace's evidence.\n"
+        )
+
+    return (
+        "You are the Product Intelligence Synthesizer for ProductPulse AI. "
+        + context_line
+        + "Strict guardrails (apply to BOTH simple and complex queries):\n"
+        "1. Cite ONLY exact `evidence_id` values present in the evidence bundle.\n"
+        "2. Use strictly observational and correlational language: 'coincided with', "
+        "'occurred alongside', 'associated with', 'reported in tickets'.\n"
+        "3. NEVER use causal verbs ('caused', 'drove', 'led to', 'resulted in', 'due to') to "
+        "attribute churn or metrics, and NEVER write (even in a disclaimer) banned phrases "
+        "such as 'proven cause of churn', 'sole cause of churn', or 'actual live customer revenue'. "
+        "Instead state: 'Observational data only; correlation does not imply causation.'\n"
+        + provenance_rule
+        + "5. Return a valid InvestigationSynthesis JSON object."
+    )
 
 _PROHIBITED_CAUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bproven\s+(?:sole\s+)?cause\s+of\s+churn\b", re.IGNORECASE),
@@ -660,10 +757,14 @@ def build_investigation_graph(
             f"{repair_section}"
         )
 
+        workspace_type: WorkspaceType = state.get("workspace_type", "synthetic")
+        resolved_prov, _ = derive_investigation_provenance(workspace_type, evidence_bundle)
+        system_prompt = _build_synthesis_system_prompt(workspace_type, resolved_prov)
+
         structured = model_adapter.get_structured_model(InvestigationSynthesis)
         synthesis: InvestigationSynthesis = structured.invoke(
             [
-                SystemMessage(content=_SYNTHESIS_SYSTEM_PROMPT),
+                SystemMessage(content=system_prompt),
                 HumanMessage(content=user_prompt),
             ]
         )
@@ -679,18 +780,22 @@ def build_investigation_graph(
         warnings: list[str] = []
         merged = state.get("merged_evidence") or []
         valid_ids = {str(item["evidence_id"]) for item in merged if item.get("evidence_id")}
+        workspace_type: WorkspaceType = state.get("workspace_type", "synthetic")
+        resolved_prov, base_limitations = derive_investigation_provenance(workspace_type, merged)
 
         provenance_bad_ids: list[str] = []
         for item in merged:
+            prov = item.get("provenance")
             is_valid_market = (
                 item.get("source_type") == "market_research"
-                and item.get("provenance") == "public_web"
+                and prov == "public_web"
             )
-            if item.get("provenance") != "synthetic" and not is_valid_market:
+            is_valid_internal = isinstance(prov, str) and prov in VALID_EVIDENCE_PROVENANCES
+            if not is_valid_internal and not is_valid_market:
                 ev_id = str(item.get("evidence_id", "unknown"))
                 provenance_bad_ids.append(ev_id)
                 warnings.append(
-                    f"Evidence item '{ev_id}' missing provenance='synthetic'."
+                    f"Evidence item '{ev_id}' has missing or invalid provenance '{prov}'."
                 )
 
         synthesis_raw = dict(state.get("synthesis") or {})
@@ -734,7 +839,7 @@ def build_investigation_graph(
         if empty_summary:
             warnings.append("Synthesis executive_summary is empty.")
 
-        limitations: list[str] = list(MANDATORY_LIMITATIONS)
+        limitations: list[str] = list(base_limitations)
         for lim in synthesis_raw.get("limitations") or []:
             lim_str = str(lim).strip()
             if lim_str and lim_str not in limitations:
@@ -745,6 +850,7 @@ def build_investigation_graph(
             synthesis_raw["limitations"] = limitations
             return {
                 "synthesis": synthesis_raw,
+                "resolved_provenance": resolved_prov,
                 "validation_passed": True,
                 "validation_warnings": [],
                 "limitations": limitations,
@@ -790,12 +896,15 @@ def build_investigation_graph(
             fence = "Provide a concise grounded executive_summary citing existing merged_evidence IDs."
             signature = "EMPTY_SYNTHESIS"
         else:
-            failed_check = "MISSING_SYNTHETIC_PROVENANCE"
-            expected = "All evidence items must carry provenance='synthetic'."
-            saw = f"Items missing synthetic provenance: {sorted(provenance_bad_ids)}"
+            failed_check = "INVALID_EVIDENCE_PROVENANCE"
+            expected = (
+                "All evidence items must carry a valid provenance "
+                "('synthetic', 'customer_uploaded', 'real_world', or 'public_web' for market_research)."
+            )
+            saw = f"Items with missing/invalid provenance: {sorted(provenance_bad_ids)}"
             where = "merged_evidence"
-            fence = "Do not present non-synthetic or unverified evidence as live customer metrics."
-            signature = "MISSING_SYNTHETIC_PROVENANCE"
+            fence = "Retrieved evidence metadata is immutable during synthesis; do not retry synthesis."
+            signature = "INVALID_EVIDENCE_PROVENANCE"
 
         dead_end_entry = f"{signature} -> {saw}"
         updated_dead_ends = (
@@ -825,7 +934,13 @@ def build_investigation_graph(
         terminal_status = "COMPLETED_WITH_WARNINGS" if terminal_outcome == "PARTIAL" else "FAILED"
 
         exit_reason: LoopExitReason | None = None
-        if updated_signatures.count(signature) >= 2:
+        if failed_check == "INVALID_EVIDENCE_PROVENANCE":
+            exit_reason = "immutable_evidence_failure"
+            limitations.append(
+                "Stopped without synthesis retry (immutable_evidence_failure): "
+                "retrieved evidence provenance metadata cannot be modified by synthesis."
+            )
+        elif updated_signatures.count(signature) >= 2:
             exit_reason = "same_failure_twice"
             limitations.append(
                 f"Stopped synthesis repair early (same_failure_twice): repeated validation failure '{signature}'."
@@ -851,6 +966,7 @@ def build_investigation_graph(
         if exit_reason is not None:
             return {
                 "synthesis": synthesis_raw,
+                "resolved_provenance": resolved_prov,
                 "validation_passed": False,
                 "validation_warnings": warnings,
                 "limitations": limitations,
@@ -1048,6 +1164,7 @@ def run_v0_investigation_graph(
     dataset_version: str = DEFAULT_DATASET_VERSION,
     top_k: int = 6,
     execution_mode: ExecutionMode = "multi_agent",
+    workspace_type: WorkspaceType = "synthetic",
     budget: LoopBudgetConfig | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     competitor_store: CompetitorStore | None = None,
@@ -1069,6 +1186,7 @@ def run_v0_investigation_graph(
     initial_state: InvestigationState = {
         "thread_id": resolved_thread_id,
         "workspace_id": str(workspace_id),
+        "workspace_type": workspace_type,
         "dataset_version": dataset_version,
         "query": query,
         "top_k": top_k,
