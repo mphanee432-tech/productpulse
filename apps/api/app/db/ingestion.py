@@ -487,7 +487,9 @@ class PostgresIngestionStore:
         with tenant_scoped_cursor(self._database_url, workspace_id=ws_str) as cur:
             for rec in records:
                 vec_literal = format_pgvector(rec.embedding) if rec.embedding is not None else None
-                is_title_only = bool(rec.source_metadata.get("title_only"))
+                is_title_only = bool(rec.source_metadata.get("title_only")) or (
+                    rec.body.strip() == "[No issue description provided — title-only GitHub issue]"
+                )
                 fts_body = "" if is_title_only else rec.body
                 metadata_json = json.dumps(rec.source_metadata or {})
                 cur.execute(

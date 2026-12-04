@@ -1304,3 +1304,223 @@ def test_github_csv_rejects_missing_conflicting_repo_and_invalid_rows_and_preser
     assert len(retained) == 1
     assert retained[0].external_id == "gh:org-a/repo1#14"
     assert retained[0].embedding is None
+
+
+def test_github_csv_flexible_aliases_whitespace_conflicts_and_url_derivation(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. All approved aliases + header whitespace + URL-derived repo & issue_number
+    alias_csv = (
+        b"  issue_number ,  subject  , description , status , tags , author , created_at , updated_at , closed_at , html_url , repo \n"
+        b'77,"SSO SAML failure","403 during Okta callback",OPEN,"bug, auth",erin,2026-11-01T10:00:00Z,2026-11-02T10:00:00Z,,https://github.com/Acme/Portal/issues/77,Acme/Portal\n'
+    )
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Alias GitHub CSV", "csv_format": "github_issues"},
+        files={"file": ("alias.csv", alias_csv, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["job"]["status"] == "COMPLETED"
+    assert resp.json()["job"]["imported_count"] == 1
+    rec = next(iter(store._feedback.values()))
+    assert rec.external_id == "gh:acme/portal#77"
+    assert rec.title == "SSO SAML failure"
+    assert rec.body == "403 during Okta callback"
+    assert rec.source_metadata["repository"] == "acme/portal"
+    assert rec.source_metadata["state"] == "open"
+    assert rec.source_metadata["labels"] == ["bug", "auth"]
+    assert rec.source_metadata["author"] == "erin"
+    assert rec.source_metadata["updated_at"] == "2026-11-02T10:00:00+00:00"
+    assert rec.source_metadata["closed_at"] is None
+
+    # 2. Derive BOTH issue_number AND repository from valid GitHub issue URL (no Number/Repository columns)
+    url_only_csv = (
+        b"Title,URL,Created\n"
+        b'"Derived from URL only",https://github.com/Org-X/App/issues/99,2026-11-05T08:00:00Z\n'
+    )
+    resp_url = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "URL Derived GitHub CSV", "csv_format": "github_issues"},
+        files={"file": ("url_only.csv", url_only_csv, "text/csv")},
+    )
+    assert resp_url.status_code == 201, resp_url.text
+    assert resp_url.json()["job"]["status"] == "COMPLETED"
+    assert resp_url.json()["job"]["imported_count"] == 1
+    by_ext = {r.external_id: r for r in store._feedback.values()}
+    assert "gh:org-x/app#99" in by_ext
+    rec_99 = by_ext["gh:org-x/app#99"]
+    assert rec_99.source_metadata["repository"] == "org-x/app"
+    assert rec_99.source_metadata["issue_number"] == 99
+    # Absent Labels column -> None (unknown), distinct from known empty []
+    assert rec_99.source_metadata["labels"] is None
+
+    # 3. Conflict between URL repo and form repository when row Repository column is absent
+    conflict_url_csv = (
+        b"Number,Title,URL,Created\n"
+        b'100,"Conflict URL vs form repo",https://github.com/org-a/repo-one/issues/100,2026-11-05T08:00:00Z\n'
+    )
+    resp_conflict = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "Conflict URL Form Repo",
+            "csv_format": "github_issues",
+            "repository": "org-b/repo-two",
+        },
+        files={"file": ("conflict.csv", conflict_url_csv, "text/csv")},
+    )
+    assert resp_conflict.status_code == 201, resp_conflict.text
+    assert resp_conflict.json()["job"]["status"] == "FAILED"
+    assert resp_conflict.json()["job"]["rejected_count"] == 1
+    assert resp_conflict.json()["job"]["errors"][0]["field"] == "repository"
+
+    # 4. Conflicting aliases in header row (Title + subject) -> FAILED header error
+    conflicting_headers_csv = b"Number,Title,subject\n1,First,Second\n"
+    resp_hdr = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={
+            "source_name": "Conflicting Headers",
+            "csv_format": "github_issues",
+            "repository": "acme/web",
+        },
+        files={"file": ("bad_hdr.csv", conflicting_headers_csv, "text/csv")},
+    )
+    assert resp_hdr.status_code == 201, resp_hdr.text
+    hdr_job = resp_hdr.json()["job"]
+    assert hdr_job["status"] == "FAILED"
+    assert hdr_job["imported_count"] == 0
+    assert hdr_job["errors"][0]["field"] == "headers"
+    assert "Conflicting" in hdr_job["errors"][0]["message"]
+
+
+def test_standard_csv_regression_never_auto_switches_to_github_mode(
+    client_with_ingestion: Any,
+) -> None:
+    client, store, _embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Omitting csv_format on a GitHub-style title-only CSV MUST fail standard validation
+    gh_csv = b"Number,Title,State,Author,Labels,Created\n1,Title only issue,open,alice,bug,2026-11-01T00:00:00Z\n"
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Default Standard Format"},
+        files={"file": ("gh_as_std.csv", gh_csv, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    job = resp.json()["job"]
+    assert job["status"] == "FAILED"
+    assert job["imported_count"] == 0
+    assert job["errors"][0]["field"] == "headers"
+    assert "body (or description)" in job["errors"][0]["message"]
+    assert len(store._feedback) == 0
+
+    # 2. Standard CSV missing title or missing body on rows remains invalid
+    std_invalid_rows = (
+        b"title,body\n"
+        b',Missing title body\n'
+        b'Missing body title,\n'
+        b'Valid title,Valid body\n'
+    )
+    resp2 = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Standard Validation Check"},
+        files={"file": ("std.csv", std_invalid_rows, "text/csv")},
+    )
+    assert resp2.status_code == 201, resp2.text
+    job2 = resp2.json()["job"]
+    assert job2["status"] == "PARTIAL"
+    assert job2["imported_count"] == 1
+    assert job2["rejected_count"] == 2
+    assert {e["field"] for e in job2["errors"]} == {"title", "body"}
+
+
+def test_github_csv_metadata_empty_vs_unknown_backfill_fts_exclusion_and_cross_source_scope(
+    client_with_ingestion: Any,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from app.db.ingestion import IngestedFeedbackRecord, PostgresIngestionStore
+    from app.services.ingestion_service import TITLE_ONLY_GITHUB_BODY_PLACEHOLDER
+
+    client, store, embedder, _gh, _role_map = client_with_ingestion
+
+    # 1. Present empty Labels cell -> [] (known empty), in-file duplicate embeds only once
+    csv_body = (
+        b"Number,Title,Labels,Repository,Created\n"
+        b'50,"Title only empty labels","",Acme/Web,2026-11-10T00:00:00Z\n'
+        b'50,"Title only empty labels","",acme/web,2026-11-10T00:00:00Z\n'
+    )
+    resp = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Source Alpha", "csv_format": "github_issues"},
+        files={"file": ("gh_dedup.csv", csv_body, "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["job"]["imported_count"] == 1
+    assert resp.json()["job"]["duplicate_count"] == 1
+    assert len(embedder.embedded_texts) == 1
+    assert embedder.embedded_texts[0] == "title: none | text: Title only empty labels"
+    rec = next(iter(store._feedback.values()))
+    assert rec.source_metadata["labels"] == []
+    assert rec.source_metadata["repository"] == "acme/web"
+
+    # 2. Embedding backfill ALSO excludes generated title-only placeholder
+    embedder.embedded_texts.clear()
+    bf = client.post(
+        f"/api/v1/workspaces/{WS_A}/embeddings/backfill",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"limit": 10, "force_reembed": True},
+    )
+    assert bf.status_code == 200, bf.text
+    assert bf.json()["updated"] == 1
+    assert embedder.embedded_texts == ["title: none | text: Title only empty labels"]
+    assert "No issue description provided" not in embedder.embedded_texts[0]
+
+    # 3. Importing the same issue under a DIFFERENT source_name creates a separate source_id
+    #    (existing uniqueness scope is (workspace_id, source_id, external_id))
+    resp_other_src = client.post(
+        f"/api/v1/workspaces/{WS_A}/sources/csv",
+        headers={"Authorization": "Bearer valid-token"},
+        data={"source_name": "Source Beta", "csv_format": "github_issues"},
+        files={"file": ("gh_dedup.csv", csv_body, "text/csv")},
+    )
+    assert resp_other_src.status_code == 201, resp_other_src.text
+    assert resp_other_src.json()["job"]["imported_count"] == 1
+    assert len(store._feedback) == 2
+
+    # 4. PostgresIngestionStore.insert_feedback_records SQL contract excludes placeholder from FTS
+    pg_store = PostgresIngestionStore("postgresql://user:pass@localhost:5432/db")
+    fake_cur = MagicMock()
+    fake_cur.fetchone.return_value = {"id": str(uuid.uuid4())}
+    fake_ctx = MagicMock()
+    fake_ctx.__enter__.return_value = fake_cur
+    fake_ctx.__exit__.return_value = False
+    with patch("app.db.ingestion.tenant_scoped_cursor", return_value=fake_ctx):
+        pg_store.insert_feedback_records(
+            workspace_id=WS_A,
+            source_id=uuid.uuid4(),
+            dataset_version="ingested_v1",
+            records=[
+                IngestedFeedbackRecord(
+                    external_id="gh:acme/web#50",
+                    title="Title only FTS check",
+                    body=TITLE_ONLY_GITHUB_BODY_PLACEHOLDER,
+                    severity="unspecified",
+                    source_metadata={"title_only": True, "repository": "acme/web"},
+                )
+            ],
+        )
+    executed_sql, executed_params = fake_cur.execute.call_args[0]
+    assert "source_metadata" in executed_sql
+    assert "to_tsvector('english'" in executed_sql
+    # Params index 8 = title for FTS, index 9 = fts_body (MUST be empty string, NOT placeholder)
+    assert executed_params[8] == "Title only FTS check"
+    assert executed_params[9] == ""
+

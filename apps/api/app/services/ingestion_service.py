@@ -221,6 +221,81 @@ def _format_record_embedding_text(
     return format_document_for_embedding(body, title=title)
 
 
+_GITHUB_CSV_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "number": ("number", "issuenumber"),
+    "title": ("title", "subject"),
+    "body": ("body", "description"),
+    "state": ("state", "status"),
+    "labels": ("labels", "label", "tags", "tag"),
+    "author": ("author", "user"),
+    "created": ("created", "createdat"),
+    "updated": ("updated", "updatedat"),
+    "closed": ("closed", "closedat"),
+    "url": ("url", "htmlurl"),
+    "repository": ("repository", "repo"),
+}
+
+
+def _resolve_github_csv_headers(
+    fieldnames: list[str],
+) -> tuple[dict[str, str | None], list[IngestionErrorItem]]:
+    """Map normalized GitHub CSV headers to canonical fields and reject conflicting aliases."""
+    alias_to_canonical = {
+        alias: canonical
+        for canonical, aliases in _GITHUB_CSV_HEADER_ALIASES.items()
+        for alias in aliases
+    }
+    seen_normalized: dict[str, list[str]] = {}
+    canonical_matches: dict[str, list[str]] = {}
+
+    for raw_header in fieldnames:
+        if not raw_header or not raw_header.strip():
+            continue
+        norm = _normalize_csv_header(raw_header)
+        seen_normalized.setdefault(norm, []).append(raw_header.strip())
+        canonical = alias_to_canonical.get(norm)
+        if canonical is not None:
+            canonical_matches.setdefault(canonical, []).append(raw_header.strip())
+
+    errors: list[IngestionErrorItem] = []
+    for norm, cols in seen_normalized.items():
+        if len(cols) > 1 and norm in alias_to_canonical:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=1,
+                    field="headers",
+                    message=(
+                        f"Conflicting duplicate CSV header columns for '{alias_to_canonical[norm]}': "
+                        f"{', '.join(cols)}."
+                    ),
+                )
+            )
+    for canonical, cols in canonical_matches.items():
+        unique_cols = list(dict.fromkeys(cols))
+        if len(unique_cols) > 1:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=1,
+                    field="headers",
+                    message=(
+                        f"Conflicting alias columns mapped to '{canonical}': "
+                        f"{', '.join(unique_cols)}."
+                    ),
+                )
+            )
+    if errors:
+        return ({}, errors)
+
+    resolved: dict[str, str | None] = {canonical: None for canonical in _GITHUB_CSV_HEADER_ALIASES}
+    for raw_header in fieldnames:
+        if not raw_header or not raw_header.strip():
+            continue
+        canonical = alias_to_canonical.get(_normalize_csv_header(raw_header))
+        if canonical is not None and resolved[canonical] is None:
+            resolved[canonical] = raw_header
+    return (resolved, [])
+
+
 def parse_github_issues_csv(
     raw_bytes: bytes,
     *,
@@ -236,7 +311,7 @@ def parse_github_issues_csv(
     validated_default_repo: str | None = None
     if default_repository is not None and default_repository.strip():
         try:
-            validated_default_repo = validate_github_repo(default_repository)
+            validated_default_repo = validate_github_repo(default_repository).lower()
         except GitHubRepoValidationError as exc:
             raise CsvPayloadError(str(exc), field="repository") from exc
 
@@ -253,17 +328,19 @@ def parse_github_issues_csv(
             0,
         )
 
-    norm_map = {
-        _normalize_csv_header(h): h for h in reader.fieldnames if h and h.strip()
-    }
-    number_col = norm_map.get("number") or norm_map.get("issuenumber")
-    title_col = norm_map.get("title")
-    if number_col is None or title_col is None:
+    resolved_headers, header_errors = _resolve_github_csv_headers(list(reader.fieldnames))
+    if header_errors:
+        return ([], header_errors, 0)
+
+    number_col = resolved_headers["number"]
+    title_col = resolved_headers["title"]
+    url_col = resolved_headers["url"]
+    if title_col is None or (number_col is None and url_col is None):
         missing = []
-        if number_col is None:
-            missing.append("Number")
         if title_col is None:
-            missing.append("Title")
+            missing.append("Title (or subject)")
+        if number_col is None and url_col is None:
+            missing.append("Number (or issue_number / GitHub URL)")
         return (
             [],
             [
@@ -278,15 +355,14 @@ def parse_github_issues_csv(
             0,
         )
 
-    body_col = norm_map.get("body") or norm_map.get("description")
-    state_col = norm_map.get("state")
-    labels_col = norm_map.get("labels") or norm_map.get("label")
-    author_col = norm_map.get("author") or norm_map.get("user")
-    created_col = norm_map.get("created") or norm_map.get("createdat")
-    updated_col = norm_map.get("updated") or norm_map.get("updatedat")
-    closed_col = norm_map.get("closed") or norm_map.get("closedat")
-    url_col = norm_map.get("url") or norm_map.get("htmlurl")
-    repo_col = norm_map.get("repository") or norm_map.get("repo")
+    body_col = resolved_headers["body"]
+    state_col = resolved_headers["state"]
+    labels_col = resolved_headers["labels"]
+    author_col = resolved_headers["author"]
+    created_col = resolved_headers["created"]
+    updated_col = resolved_headers["updated"]
+    closed_col = resolved_headers["closed"]
+    repo_col = resolved_headers["repository"]
 
     valid_records: list[IngestedFeedbackRecord] = []
     errors: list[IngestionErrorItem] = []
@@ -303,18 +379,6 @@ def parse_github_issues_csv(
                 )
             )
             break
-
-        raw_number = (row.get(number_col) or "").strip().lstrip("#")
-        if not raw_number or not raw_number.isdigit() or int(raw_number) < 1:
-            errors.append(
-                IngestionErrorItem(
-                    row_number=row_idx,
-                    field="number",
-                    message="Row is missing a valid positive integer GitHub issue 'Number'.",
-                )
-            )
-            continue
-        issue_number = int(raw_number)
 
         raw_title = (row.get(title_col) or "").strip()
         if not raw_title:
@@ -343,10 +407,38 @@ def parse_github_issues_csv(
             url_match = GITHUB_ISSUE_URL_RE.match(raw_url)
             if url_match:
                 try:
-                    url_repo = validate_github_repo(url_match.group(1))
+                    url_repo = validate_github_repo(url_match.group(1)).lower()
                     url_issue_num = int(url_match.group(2))
                 except GitHubRepoValidationError:
                     url_repo = None
+
+        raw_number = ((row.get(number_col) or "").strip().lstrip("#") if number_col else "")
+        issue_number: int | None = None
+        if raw_number:
+            if not raw_number.isdigit() or int(raw_number) < 1:
+                errors.append(
+                    IngestionErrorItem(
+                        row_number=row_idx,
+                        field="number",
+                        message="Row is missing a valid positive integer GitHub issue 'Number'.",
+                    )
+                )
+                continue
+            issue_number = int(raw_number)
+        elif url_issue_num is not None and url_issue_num >= 1:
+            issue_number = url_issue_num
+        else:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="number",
+                    message=(
+                        "Row is missing a valid positive integer GitHub issue 'Number' "
+                        "(or a valid GitHub issue URL)."
+                    ),
+                )
+            )
+            continue
 
         if url_issue_num is not None and url_issue_num != issue_number:
             errors.append(
@@ -364,7 +456,7 @@ def parse_github_issues_csv(
         row_repo: str | None = None
         if raw_row_repo is not None:
             try:
-                row_repo = validate_github_repo(raw_row_repo)
+                row_repo = validate_github_repo(raw_row_repo).lower()
             except GitHubRepoValidationError as exc:
                 errors.append(
                     IngestionErrorItem(
@@ -375,14 +467,11 @@ def parse_github_issues_csv(
                 )
                 continue
 
-        # Reconcile repository identity across Row column, URL, and optional form default
-        candidates_repo = [r for r in (row_repo, url_repo) if r is not None]
-        if not candidates_repo and validated_default_repo is not None:
-            candidates_repo.append(validated_default_repo)
-        elif validated_default_repo is not None and row_repo is not None:
-            candidates_repo.append(validated_default_repo)
-
-        unique_repos = {r.lower(): r for r in candidates_repo}
+        # Reconcile canonical repository identity across Row column, URL, and optional form default
+        candidates_repo = [
+            r for r in (row_repo, url_repo, validated_default_repo) if r is not None
+        ]
+        unique_repos = list(dict.fromkeys(candidates_repo))
         if not unique_repos:
             errors.append(
                 IngestionErrorItem(
@@ -407,7 +496,7 @@ def parse_github_issues_csv(
                 )
             )
             continue
-        resolved_repo = next(iter(unique_repos.values()))
+        resolved_repo = unique_repos[0]
 
         created_dt, created_ok = _parse_strict_optional_timestamp(
             row.get(created_col) if created_col else None
@@ -458,12 +547,15 @@ def parse_github_issues_csv(
             else _truncate(raw_body, MAX_BODY_CHARS)
         )
 
-        parsed_labels = _parse_github_labels(row.get(labels_col) if labels_col else None)
-        category = _infer_github_category([{"name": lbl} for lbl in parsed_labels])
+        # Preserve distinction between absent Labels column (None = unknown) and empty cell ([] = known empty)
+        parsed_labels: list[str] | None = (
+            _parse_github_labels(row.get(labels_col)) if labels_col is not None else None
+        )
+        category = _infer_github_category([{"name": lbl} for lbl in (parsed_labels or [])])
         state = ((row.get(state_col) or "").strip().lower() if state_col else "") or None
         author = ((row.get(author_col) or "").strip() if author_col else "") or None
 
-        external_id = f"gh:{resolved_repo.lower()}#{issue_number}"
+        external_id = f"gh:{resolved_repo}#{issue_number}"
         source_metadata: dict[str, Any] = {
             "format": "github_issues",
             "repository": resolved_repo,
@@ -634,11 +726,12 @@ def _embed_new_records(
 ) -> tuple[list[IngestedFeedbackRecord], list[IngestionErrorItem]]:
     """Compute embeddings only for non-duplicate records; degrade cleanly to FTS-only."""
     warnings: list[IngestionErrorItem] = []
-    new_indices = [
-        idx
-        for idx, rec in enumerate(records)
-        if rec.external_id not in existing_external_ids
-    ]
+    seen_external_ids = set(existing_external_ids)
+    new_indices: list[int] = []
+    for idx, rec in enumerate(records):
+        if rec.external_id not in seen_external_ids:
+            seen_external_ids.add(rec.external_id)
+            new_indices.append(idx)
     if not new_indices:
         return (records, warnings)
 
@@ -731,7 +824,7 @@ def ingest_csv_feedback(
 
     source_config: dict[str, Any] = {"max_rows": MAX_CSV_ROWS, "csv_format": csv_format}
     if csv_format == "github_issues" and repository and repository.strip():
-        source_config["repository"] = repository.strip()
+        source_config["repository"] = repository.strip().lower()
 
     source = store.get_or_create_source(
         workspace_id=workspace_id,
