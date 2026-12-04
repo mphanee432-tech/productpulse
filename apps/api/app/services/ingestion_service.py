@@ -13,12 +13,13 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import math
 import os
 import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel
@@ -50,6 +51,13 @@ MAX_TITLE_CHARS = 300
 MAX_BODY_CHARS = 4_000
 
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_ISSUE_URL_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+
+CsvFormatType = Literal["standard", "github_issues"]
+TITLE_ONLY_GITHUB_BODY_PLACEHOLDER = "[No issue description provided — title-only GitHub issue]"
 
 
 class CsvPayloadError(ValueError):
@@ -156,6 +164,336 @@ def _deterministic_csv_external_id(title: str, body: str) -> str:
     canonical = f"{' '.join(title.lower().split())}\n{' '.join(body.lower().split())}"
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
     return f"csv:{digest}"
+
+
+def _normalize_csv_header(raw: str) -> str:
+    """Normalize CSV header names case-insensitively, ignoring spaces, hyphens, and underscores."""
+    return re.sub(r"[\s_\-]+", "", raw.strip().lower())
+
+
+def _parse_strict_optional_timestamp(raw: str | None) -> tuple[datetime | None, bool]:
+    """Parse an optional ISO-8601/YYYY-MM-DD timestamp. Returns (dt_or_none, is_valid)."""
+    if not raw or not raw.strip():
+        return (None, True)
+    cleaned = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC), True)
+    except ValueError:
+        return (None, False)
+
+
+def _parse_github_labels(raw: str | None) -> list[str]:
+    """Deterministically parse GitHub CSV labels (comma/semicolon/pipe separated or JSON list)."""
+    if not raw or not raw.strip():
+        return []
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            pass
+    parts = re.split(r"[,;|]", cleaned)
+    seen: set[str] = set()
+    labels: list[str] = []
+    for part in parts:
+        lbl = part.strip()
+        if lbl and lbl.lower() not in seen:
+            seen.add(lbl.lower())
+            labels.append(lbl)
+    return labels
+
+
+def _format_record_embedding_text(
+    *,
+    title: str,
+    body: str,
+    source_metadata: dict[str, Any] | None = None,
+) -> str:
+    """Format record text for Gemini Embedding 2, excluding generated title-only placeholders."""
+    is_title_only = bool((source_metadata or {}).get("title_only")) or (
+        body.strip() == TITLE_ONLY_GITHUB_BODY_PLACEHOLDER
+    )
+    if is_title_only:
+        return format_document_for_embedding(title)
+    return format_document_for_embedding(body, title=title)
+
+
+def parse_github_issues_csv(
+    raw_bytes: bytes,
+    *,
+    default_repository: str | None = None,
+) -> tuple[list[IngestedFeedbackRecord], list[IngestionErrorItem], int]:
+    """Deterministically validate and normalize a GitHub Issues CSV export."""
+    if not raw_bytes:
+        raise CsvPayloadError("Uploaded CSV file is empty.")
+    if len(raw_bytes) > MAX_CSV_BYTES:
+        raise CsvPayloadError(
+            f"CSV payload exceeds the {MAX_CSV_BYTES // 1024} KB free-tier safety limit."
+        )
+    validated_default_repo: str | None = None
+    if default_repository is not None and default_repository.strip():
+        try:
+            validated_default_repo = validate_github_repo(default_repository)
+        except GitHubRepoValidationError as exc:
+            raise CsvPayloadError(str(exc), field="repository") from exc
+
+    try:
+        decoded = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise CsvPayloadError("CSV file must be valid UTF-8 encoded text.") from exc
+
+    reader = csv.DictReader(io.StringIO(decoded))
+    if not reader.fieldnames:
+        return (
+            [],
+            [IngestionErrorItem(row_number=1, field="headers", message="CSV header row is missing.")],
+            0,
+        )
+
+    norm_map = {
+        _normalize_csv_header(h): h for h in reader.fieldnames if h and h.strip()
+    }
+    number_col = norm_map.get("number") or norm_map.get("issuenumber")
+    title_col = norm_map.get("title")
+    if number_col is None or title_col is None:
+        missing = []
+        if number_col is None:
+            missing.append("Number")
+        if title_col is None:
+            missing.append("Title")
+        return (
+            [],
+            [
+                IngestionErrorItem(
+                    row_number=1,
+                    field="headers",
+                    message=(
+                        f"Missing required GitHub Issues CSV column(s): {', '.join(missing)}."
+                    ),
+                )
+            ],
+            0,
+        )
+
+    body_col = norm_map.get("body") or norm_map.get("description")
+    state_col = norm_map.get("state")
+    labels_col = norm_map.get("labels") or norm_map.get("label")
+    author_col = norm_map.get("author") or norm_map.get("user")
+    created_col = norm_map.get("created") or norm_map.get("createdat")
+    updated_col = norm_map.get("updated") or norm_map.get("updatedat")
+    closed_col = norm_map.get("closed") or norm_map.get("closedat")
+    url_col = norm_map.get("url") or norm_map.get("htmlurl")
+    repo_col = norm_map.get("repository") or norm_map.get("repo")
+
+    valid_records: list[IngestedFeedbackRecord] = []
+    errors: list[IngestionErrorItem] = []
+    total_rows = 0
+
+    for row_idx, row in enumerate(reader, start=2):
+        total_rows += 1
+        if total_rows > MAX_CSV_ROWS:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="file",
+                    message=f"Row limit exceeded: maximum {MAX_CSV_ROWS} rows per upload.",
+                )
+            )
+            break
+
+        raw_number = (row.get(number_col) or "").strip().lstrip("#")
+        if not raw_number or not raw_number.isdigit() or int(raw_number) < 1:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="number",
+                    message="Row is missing a valid positive integer GitHub issue 'Number'.",
+                )
+            )
+            continue
+        issue_number = int(raw_number)
+
+        raw_title = (row.get(title_col) or "").strip()
+        if not raw_title:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="title",
+                    message="Row is missing required 'Title' value.",
+                )
+            )
+            continue
+
+        raw_url = ((row.get(url_col) or "").strip() if url_col else "") or None
+        url_repo: str | None = None
+        url_issue_num: int | None = None
+        if raw_url is not None:
+            if not raw_url.startswith(("http://", "https://")):
+                errors.append(
+                    IngestionErrorItem(
+                        row_number=row_idx,
+                        field="url",
+                        message="Issue URL must start with http:// or https://.",
+                    )
+                )
+                continue
+            url_match = GITHUB_ISSUE_URL_RE.match(raw_url)
+            if url_match:
+                try:
+                    url_repo = validate_github_repo(url_match.group(1))
+                    url_issue_num = int(url_match.group(2))
+                except GitHubRepoValidationError:
+                    url_repo = None
+
+        if url_issue_num is not None and url_issue_num != issue_number:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="number",
+                    message=(
+                        f"Issue Number #{issue_number} conflicts with URL issue #{url_issue_num}."
+                    ),
+                )
+            )
+            continue
+
+        raw_row_repo = ((row.get(repo_col) or "").strip() if repo_col else "") or None
+        row_repo: str | None = None
+        if raw_row_repo is not None:
+            try:
+                row_repo = validate_github_repo(raw_row_repo)
+            except GitHubRepoValidationError as exc:
+                errors.append(
+                    IngestionErrorItem(
+                        row_number=row_idx,
+                        field="repository",
+                        message=str(exc),
+                    )
+                )
+                continue
+
+        # Reconcile repository identity across Row column, URL, and optional form default
+        candidates_repo = [r for r in (row_repo, url_repo) if r is not None]
+        if not candidates_repo and validated_default_repo is not None:
+            candidates_repo.append(validated_default_repo)
+        elif validated_default_repo is not None and row_repo is not None:
+            candidates_repo.append(validated_default_repo)
+
+        unique_repos = {r.lower(): r for r in candidates_repo}
+        if not unique_repos:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="repository",
+                    message=(
+                        "Missing repository identity ('owner/repo'); include a 'Repository' column, "
+                        "a GitHub issue URL, or supply the repository field."
+                    ),
+                )
+            )
+            continue
+        if len(unique_repos) > 1:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="repository",
+                    message=(
+                        "Conflicting repository identifiers found across row Repository, URL, "
+                        "and/or repository form field."
+                    ),
+                )
+            )
+            continue
+        resolved_repo = next(iter(unique_repos.values()))
+
+        created_dt, created_ok = _parse_strict_optional_timestamp(
+            row.get(created_col) if created_col else None
+        )
+        if not created_ok:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="created_at",
+                    message="Invalid 'Created' timestamp format; expected ISO-8601 date or datetime.",
+                )
+            )
+            continue
+        created_at_missing = created_dt is None
+        final_created_at = created_dt if created_dt is not None else datetime.now(UTC)
+
+        updated_dt, updated_ok = _parse_strict_optional_timestamp(
+            row.get(updated_col) if updated_col else None
+        )
+        if not updated_ok:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="updated_at",
+                    message="Invalid 'UpdatedAt' timestamp format; expected ISO-8601 date or datetime.",
+                )
+            )
+            continue
+
+        closed_dt, closed_ok = _parse_strict_optional_timestamp(
+            row.get(closed_col) if closed_col else None
+        )
+        if not closed_ok:
+            errors.append(
+                IngestionErrorItem(
+                    row_number=row_idx,
+                    field="closed_at",
+                    message="Invalid 'ClosedAt' timestamp format; expected ISO-8601 date or datetime.",
+                )
+            )
+            continue
+
+        raw_body = ((row.get(body_col) or "").strip() if body_col else "")
+        title_only = not raw_body
+        final_body = (
+            TITLE_ONLY_GITHUB_BODY_PLACEHOLDER
+            if title_only
+            else _truncate(raw_body, MAX_BODY_CHARS)
+        )
+
+        parsed_labels = _parse_github_labels(row.get(labels_col) if labels_col else None)
+        category = _infer_github_category([{"name": lbl} for lbl in parsed_labels])
+        state = ((row.get(state_col) or "").strip().lower() if state_col else "") or None
+        author = ((row.get(author_col) or "").strip() if author_col else "") or None
+
+        external_id = f"gh:{resolved_repo.lower()}#{issue_number}"
+        source_metadata: dict[str, Any] = {
+            "format": "github_issues",
+            "repository": resolved_repo,
+            "issue_number": issue_number,
+            "state": state,
+            "labels": parsed_labels,
+            "author": author,
+            "updated_at": updated_dt.isoformat() if updated_dt is not None else None,
+            "closed_at": closed_dt.isoformat() if closed_dt is not None else None,
+            "title_only": title_only,
+            "created_at_missing": created_at_missing,
+        }
+
+        valid_records.append(
+            IngestedFeedbackRecord(
+                external_id=external_id,
+                title=_truncate(raw_title, MAX_TITLE_CHARS),
+                body=final_body,
+                category=category,
+                severity="unspecified",
+                sentiment=None,
+                customer_segment=None,
+                source_url=raw_url,
+                created_at=final_created_at,
+                provenance="customer_uploaded",
+                source_metadata=source_metadata,
+            )
+        )
+
+    return (valid_records, errors, total_rows)
 
 
 def parse_csv_feedback(
@@ -318,7 +656,11 @@ def _embed_new_records(
         return (records, warnings)
 
     texts = [
-        format_document_for_embedding(records[i].body, title=records[i].title)
+        _format_record_embedding_text(
+            title=records[i].title,
+            body=records[i].body,
+            source_metadata=records[i].source_metadata,
+        )
         for i in new_indices
     ]
     try:
@@ -370,20 +712,32 @@ def ingest_csv_feedback(
     source_name: str,
     raw_bytes: bytes,
     embedding_adapter: EmbeddingAdapter | None,
+    csv_format: CsvFormatType = "standard",
+    repository: str | None = None,
 ) -> tuple[DataSourceRecord, IngestionJobRecord]:
     """Run bounded CSV ingestion, deduplication, embedding, and job persistence."""
     cleaned_name = source_name.strip()
     if len(cleaned_name) < 2 or len(cleaned_name) > 100:
         raise CsvPayloadError("Source name must be between 2 and 100 characters.", field="source_name")
 
-    valid_records, errors, total_rows = parse_csv_feedback(raw_bytes)
+    if csv_format == "github_issues":
+        valid_records, errors, total_rows = parse_github_issues_csv(
+            raw_bytes,
+            default_repository=repository,
+        )
+    else:
+        valid_records, errors, total_rows = parse_csv_feedback(raw_bytes)
     has_fatal_header = total_rows == 0 and any(e.field == "headers" for e in errors)
+
+    source_config: dict[str, Any] = {"max_rows": MAX_CSV_ROWS, "csv_format": csv_format}
+    if csv_format == "github_issues" and repository and repository.strip():
+        source_config["repository"] = repository.strip()
 
     source = store.get_or_create_source(
         workspace_id=workspace_id,
         source_type="csv_upload",
         name=cleaned_name,
-        config={"max_rows": MAX_CSV_ROWS},
+        config=source_config,
         provenance="customer_uploaded",
         created_by=triggered_by,
     )
@@ -634,7 +988,14 @@ def backfill_workspace_embeddings(
                 ),
             )
 
-        texts = [format_document_for_embedding(c.body, title=c.title) for c in candidates]
+        texts = [
+            _format_record_embedding_text(
+                title=c.title,
+                body=c.body,
+                source_metadata=c.source_metadata,
+            )
+            for c in candidates
+        ]
         estimated_tokens = max(1, sum(len(t) for t in texts) // 4)
         batch_size = max(1, int(getattr(embedding_adapter, "_batch_size", DEFAULT_EMBED_BATCH_SIZE)))
         expected_batches = math.ceil(len(candidates) / batch_size)

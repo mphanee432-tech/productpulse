@@ -28,6 +28,9 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DATA_INGESTION_MIGRATION_PATH = (
     REPO_ROOT / "supabase" / "migrations" / "0006_v1_data_ingestion.sql"
 )
+FEEDBACK_SOURCE_METADATA_MIGRATION_PATH = (
+    REPO_ROOT / "supabase" / "migrations" / "0013_v1_feedback_source_metadata.sql"
+)
 
 
 class IngestionErrorItem(BaseModel):
@@ -85,6 +88,7 @@ class IngestedFeedbackRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     provenance: ProvenanceType = "customer_uploaded"
     embedding: list[float] | None = None
+    source_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class BackfillCursorError(ValueError):
@@ -131,6 +135,7 @@ class EmbeddingBackfillCandidate(BaseModel):
     title: str
     body: str
     created_at: datetime
+    source_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class IngestionStore(Protocol):
@@ -231,6 +236,23 @@ def load_data_ingestion_migration_sql() -> str:
 def apply_data_ingestion_migration(database_url: str) -> None:
     """Apply `0006_v1_data_ingestion.sql` using `psycopg.ClientCursor`."""
     migration_sql = load_data_ingestion_migration_sql()
+    with psycopg.connect(
+        database_url,
+        autocommit=True,
+        cursor_factory=psycopg.ClientCursor,
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute(migration_sql)
+
+
+def load_feedback_source_metadata_migration_sql() -> str:
+    """Read the idempotent `0013_v1_feedback_source_metadata.sql` additive JSONB migration."""
+    return FEEDBACK_SOURCE_METADATA_MIGRATION_PATH.read_text(encoding="utf-8")
+
+
+def apply_feedback_source_metadata_migration(database_url: str) -> None:
+    """Apply `0013_v1_feedback_source_metadata.sql` using `psycopg.ClientCursor`."""
+    migration_sql = load_feedback_source_metadata_migration_sql()
     with psycopg.connect(
         database_url,
         autocommit=True,
@@ -465,6 +487,9 @@ class PostgresIngestionStore:
         with tenant_scoped_cursor(self._database_url, workspace_id=ws_str) as cur:
             for rec in records:
                 vec_literal = format_pgvector(rec.embedding) if rec.embedding is not None else None
+                is_title_only = bool(rec.source_metadata.get("title_only"))
+                fts_body = "" if is_title_only else rec.body
+                metadata_json = json.dumps(rec.source_metadata or {})
                 cur.execute(
                     """
                     INSERT INTO public.taskflow_support_tickets (
@@ -472,7 +497,7 @@ class PostgresIngestionStore:
                         subject, body, category, severity, created_at,
                         search_vector, embedding,
                         source_id, external_id, source_url, provenance,
-                        customer_segment, sentiment
+                        customer_segment, sentiment, source_metadata
                     )
                     VALUES (
                         %s::uuid, %s::uuid, %s, NULL,
@@ -480,7 +505,7 @@ class PostgresIngestionStore:
                         to_tsvector('english', coalesce(%s, '') || ' ' || coalesce(%s, '')),
                         %s::vector,
                         %s::uuid, %s, %s, %s,
-                        %s, %s
+                        %s, %s, %s::jsonb
                     )
                     ON CONFLICT (workspace_id, source_id, external_id)
                     WHERE external_id IS NOT NULL
@@ -497,7 +522,7 @@ class PostgresIngestionStore:
                         rec.severity,
                         rec.created_at,
                         rec.title,
-                        rec.body,
+                        fts_body,
                         vec_literal,
                         src_str,
                         rec.external_id,
@@ -505,6 +530,7 @@ class PostgresIngestionStore:
                         rec.provenance,
                         rec.customer_segment,
                         rec.sentiment,
+                        metadata_json,
                     ),
                 )
                 if cur.fetchone() is not None:
@@ -639,7 +665,8 @@ class PostgresIngestionStore:
                 if after_cursor is not None:
                     cur.execute(
                         """
-                        SELECT id, subject, body, created_at
+                        SELECT id, subject, body, created_at,
+                               COALESCE(source_metadata, '{}'::jsonb) AS source_metadata
                         FROM public.taskflow_support_tickets
                         WHERE workspace_id = %s::uuid
                           AND (created_at, id) > (%s::timestamptz, %s::uuid)
@@ -651,7 +678,8 @@ class PostgresIngestionStore:
                 else:
                     cur.execute(
                         """
-                        SELECT id, subject, body, created_at
+                        SELECT id, subject, body, created_at,
+                               COALESCE(source_metadata, '{}'::jsonb) AS source_metadata
                         FROM public.taskflow_support_tickets
                         WHERE workspace_id = %s::uuid
                         ORDER BY created_at ASC, id ASC
@@ -674,7 +702,8 @@ class PostgresIngestionStore:
                 if after_cursor is not None:
                     cur.execute(
                         """
-                        SELECT id, subject, body, created_at
+                        SELECT id, subject, body, created_at,
+                               COALESCE(source_metadata, '{}'::jsonb) AS source_metadata
                         FROM public.taskflow_support_tickets
                         WHERE workspace_id = %s::uuid
                           AND embedding IS NULL
@@ -687,7 +716,8 @@ class PostgresIngestionStore:
                 else:
                     cur.execute(
                         """
-                        SELECT id, subject, body, created_at
+                        SELECT id, subject, body, created_at,
+                               COALESCE(source_metadata, '{}'::jsonb) AS source_metadata
                         FROM public.taskflow_support_tickets
                         WHERE workspace_id = %s::uuid
                           AND embedding IS NULL
@@ -708,6 +738,11 @@ class PostgresIngestionStore:
                     r["created_at"]
                     if isinstance(r["created_at"], datetime)
                     else datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
+                ),
+                source_metadata=(
+                    json.loads(r["source_metadata"])
+                    if isinstance(r.get("source_metadata"), str)
+                    else dict(r.get("source_metadata") or {})
                 ),
             )
             for r in page_rows
@@ -993,6 +1028,7 @@ class InMemoryIngestionStore:
                     title=rec.title,
                     body=rec.body,
                     created_at=ts,
+                    source_metadata=dict(rec.source_metadata or {}),
                 )
             )
         all_matching.sort(key=lambda c: (c.created_at, c.id))

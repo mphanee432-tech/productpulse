@@ -197,6 +197,7 @@ from app.services.governance import (
     verify_payload_hash,
 )
 from app.services.ingestion_service import (
+    CsvFormatType,
     CsvPayloadError,
     EmbeddingBackfillResult,
     GitHubFetchError,
@@ -650,8 +651,10 @@ async def upload_csv_source(
     embedding_adapter: Annotated[EmbeddingAdapter | None, Depends(get_optional_embedding_adapter)],
     file: Annotated[UploadFile, File(...)],
     source_name: Annotated[str, Form(...)],
+    csv_format: Annotated[CsvFormatType, Form()] = "standard",
+    repository: Annotated[str | None, Form()] = None,
 ) -> IngestionRunResponse:
-    """Upload a bounded UTF-8 CSV feedback file (<= 1 MB, <= 500 rows) for Hybrid RAG."""
+    """Upload a bounded UTF-8 CSV feedback or GitHub Issues export (<= 1 MB, <= 500 rows)."""
     raw_bytes = await file.read()
     try:
         source, job = await run_in_threadpool(
@@ -662,6 +665,8 @@ async def upload_csv_source(
             source_name=source_name,
             raw_bytes=raw_bytes,
             embedding_adapter=embedding_adapter,
+            csv_format=csv_format,
+            repository=repository,
         )
     except CsvPayloadError as exc:
         raise HTTPException(
